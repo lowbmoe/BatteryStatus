@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    name: Test & Build (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Environment info
+        run: |
+          uname -m
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build release app bundle
+        run: scripts/build-app.sh
+
+      - name: Build release batt CLI
+        run: |
+          swift build -c release --product batt
+          BIN_DIR="$(swift build -c release --show-bin-path)"
+          "$BIN_DIR/batt" --help
+
+      - name: Package build artifacts
+        run: |
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent build/BatteryStatus.app dist/BatteryStatus-macOS-arm64.zip
+          BIN_DIR="$(swift build -c release --show-bin-path)"
+          tar -czf dist/batt-macOS-arm64.tar.gz -C "$BIN_DIR" batt
+          (cd dist && shasum -a 256 BatteryStatus-macOS-arm64.zip batt-macOS-arm64.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BatteryStatus-macOS-arm64
+          path: dist/*
+          retention-days: 14
+          if-no-files-found: error

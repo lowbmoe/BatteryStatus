@@ -1,0 +1,29 @@
+# Build artifacts
+.build/
+build/
+dist/
+.swiftpm/
+*.xcodeproj/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# OS & editor junk
+.DS_Store
+.vscode/
+*.log
+
+# Local AI / agent tool state
+.omc/
+.claude/
+.codex/
+.gemini/
+
+# Secrets & signing credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.cer
+*.mobileprovision
