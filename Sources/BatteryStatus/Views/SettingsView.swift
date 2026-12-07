@@ -77,14 +77,14 @@ struct SettingsView: View {
             }
 
             Section("Data") {
+                LabeledContent("Charge History Log") {
+                    Button("Reveal in Finder") {
+                        revealLog(ChargeLog.defaultURL)
+                    }
+                }
                 LabeledContent("Health Log") {
                     Button("Reveal in Finder") {
-                        let url = HealthLog.defaultURL
-                        if FileManager.default.fileExists(atPath: url.path) {
-                            NSWorkspace.shared.activateFileViewerSelecting([url])
-                        } else {
-                            NSWorkspace.shared.open(url.deletingLastPathComponent().deletingLastPathComponent())
-                        }
+                        revealLog(HealthLog.defaultURL)
                     }
                 }
             }
@@ -111,6 +111,14 @@ struct SettingsView: View {
             form
                 .frame(width: 480)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func revealLog(_ url: URL) {
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            NSWorkspace.shared.open(url.deletingLastPathComponent().deletingLastPathComponent())
         }
     }
 }

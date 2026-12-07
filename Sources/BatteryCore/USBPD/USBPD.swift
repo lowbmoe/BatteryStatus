@@ -156,42 +156,6 @@ public struct PDIdentityHeader: Sendable, Equatable, Codable {
     }
 }
 
-/// Decoded USB-PD Cable eMarker VDO (SOP' Discover Identity, USB-PD 3.0/3.1 Table 6-39/6-40).
-public struct PDCableVDO: Sendable, Equatable, Codable {
-    public var isActive: Bool
-    public var maxCurrentA: Int?
-    public var maxVoltageV: Int?
-    public var eprCapable: Bool
-    public var usbSpeed: String?
-
-    public init(isActive: Bool, maxCurrentA: Int?, maxVoltageV: Int?, eprCapable: Bool, usbSpeed: String?) {
-        self.isActive = isActive
-        self.maxCurrentA = maxCurrentA
-        self.maxVoltageV = maxVoltageV
-        self.eprCapable = eprCapable
-        self.usbSpeed = usbSpeed
-    }
-
-    public var maxPowerW: Int? {
-        guard let a = maxCurrentA else { return nil }
-        if eprCapable { return 240 }
-        guard let v = maxVoltageV else { return nil }
-        return v * a
-    }
-
-    public var summary: String {
-        var parts: [String] = [isActive ? "Active" : "Passive"]
-        if let a = maxCurrentA { parts.append("\(a)A") }
-        if eprCapable {
-            parts.append("EPR 240W")
-        } else if let v = maxVoltageV {
-            parts.append(maxPowerW.map { "\(v)V (\($0)W)" } ?? "\(v)V")
-        }
-        if let usbSpeed { parts.append(usbSpeed) }
-        return parts.joined(separator: " · ")
-    }
-}
-
 public enum USBPD {
     /// Decodes capability flags from the first Fixed Supply PDO (raw word 0).
     /// Returns nil when the word is zero or not a Fixed Supply PDO.
@@ -217,39 +181,6 @@ public enum USBPD {
             dfpProductType: Int((raw >> 23) & 0x7),
             connectorType: Int((raw >> 21) & 0x3),
             vendorID: Int(raw & 0xFFFF))
-    }
-
-    /// Decodes a cable eMarker from SOP' Discover Identity `VDO[0]` (ID Header) and `VDO[3]` (Cable VDO).
-    public static func decodeCableVDO(idHeader: UInt32, cableVDO: UInt32) -> PDCableVDO? {
-        let ufpType = Int((idHeader >> 27) & 0x7)
-        guard ufpType == 3 || ufpType == 4 else { return nil }
-        let isActive = ufpType == 4
-        let currentCode = Int((cableVDO >> 5) & 0x3)
-        let maxCurrentA: Int? = switch currentCode {
-        case 1: 3
-        case 2: 5
-        default: nil
-        }
-        let voltageCode = Int((cableVDO >> 9) & 0x3)
-        let maxVoltageV: Int? = switch voltageCode {
-        case 0: 20
-        case 1: 30
-        case 2: 40
-        case 3: 50
-        default: nil
-        }
-        let eprCapable = (cableVDO >> 11) & 1 == 1
-        let speedCode = Int(cableVDO & 0x7)
-        let usbSpeed: String? = switch speedCode {
-        case 0: "USB 2.0"
-        case 1: "USB 3.2 Gen 1"
-        case 2: "USB 3.2 / USB4 Gen 2"
-        case 3: "USB4 Gen 3"
-        case 4: "USB4 Gen 4"
-        default: nil
-        }
-        return PDCableVDO(isActive: isActive, maxCurrentA: maxCurrentA, maxVoltageV: maxVoltageV,
-                          eprCapable: eprCapable, usbSpeed: usbSpeed)
     }
 
     /// Decodes one source PDO. Returns nil for an empty (zero) slot.

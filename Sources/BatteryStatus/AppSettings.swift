@@ -6,7 +6,22 @@ enum SettingsKey {
     static let showMenuBarIcon = "showMenuBarIcon"
     static let showMenuBarPercent = "showMenuBarPercent"
     static let chartStyle = "powerChartStyle"
+    static let panelHistoryMode = "panelHistoryMode"
     static let sampleInterval = "sampleInterval"
+}
+
+/// Mini-chart mode in the menu bar popover.
+enum PanelHistoryMode: String, CaseIterable, Identifiable {
+    case power, level
+
+    var id: String { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .power: return "Power"
+        case .level: return "Battery"
+        }
+    }
 }
 
 /// Power readout shown in the menu bar (combinable with icon and percentage toggles).

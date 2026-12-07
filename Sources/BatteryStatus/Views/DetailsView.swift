@@ -4,13 +4,14 @@ import Charts
 import SwiftUI
 
 enum DetailSection: String, CaseIterable, Identifiable {
-    case live, charger, battery, health, raw, settings
+    case live, level, charger, battery, health, raw, settings
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .live: return "Live Power"
+        case .level: return "Battery Level"
         case .charger: return "Charger"
         case .battery: return "Battery"
         case .health: return "Health Trend"
@@ -22,6 +23,7 @@ enum DetailSection: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .live: return "bolt.horizontal"
+        case .level: return "chart.xyaxis.line"
         case .charger: return "powerplug"
         case .battery: return "battery.75percent"
         case .health: return "chart.line.downtrend.xyaxis"
@@ -60,6 +62,7 @@ struct DetailsView: View {
         } detail: {
             switch router.detailSection {
             case .live: LiveSection(monitor: monitor, chartStyleOverride: chartStyleOverride)
+            case .level: BatteryLevelSection(monitor: monitor)
             case .charger: ChargerSection(snapshot: monitor.display, session: monitor.session)
             case .battery: BatterySection(snapshot: monitor.display, appleReportTime: monitor.appleReportTime)
             case .health: HealthSection(records: monitor.healthRecords, logError: monitor.healthLogError)
@@ -162,20 +165,28 @@ private struct LiveSection: View {
                     .labelsHidden()
                     .fixedSize()
                     Spacer()
-                    Toggle("Table", isOn: $showTable).toggleStyle(.switch).controlSize(.small)
+                    HStack(spacing: 6) {
+                        Text("Table")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Toggle("Table", isOn: $showTable)
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .controlSize(.small)
+                    }
                 }
                 let span = Double(minutes) * 60
-                let recent = monitor.history.recent(seconds: span)
+                let recent = monitor.history.recent(seconds: span, now: s.time)
                 if showTable {
                     MinuteTable(rows: HistoryMath.perMinute(recent).reversed())
                 } else if recent.count >= 2 {
                     if style == .flow {
-                        PowerChart(points: HistoryMath.downsample(recent, maxPoints: 600),
+                        PowerChart(points: HistoryMath.downsample(recent, maxPoints: 600, windowSpan: span),
                                    window: s.time.addingTimeInterval(-span)...s.time,
                                    style: style)
                             .frame(height: 230)
                     } else {
-                        PowerChart(points: HistoryMath.downsample(recent, maxPoints: 600),
+                        PowerChart(points: HistoryMath.downsample(recent, maxPoints: 600, windowSpan: span),
                                    window: s.time.addingTimeInterval(-span)...s.time,
                                    style: style)
                     }
@@ -211,6 +222,191 @@ private struct LiveSection: View {
         }
         .formStyle(.grouped)
         .navigationTitle("Live Power")
+    }
+}
+
+// MARK: - 24h Battery Level
+
+struct BatteryLevelSection: View {
+    let monitor: PowerMonitor
+    var entriesOverride: [ChargeEntry]?
+    var snapshotOverride: Snapshot?
+    @State private var hours = 24
+
+    var body: some View {
+        let s = snapshotOverride ?? monitor.display
+        let entries = entriesOverride ?? monitor.chargeEntries
+        let span = Double(hours) * 3600
+        let window = s.time.addingTimeInterval(-span)...s.time
+        let timeline = ChargeHistoryMath.buildTimeline(entries: entries, window: window, liveSnapshot: s)
+        let summary = timeline.summary
+        let hasEstimated = timeline.points.contains(where: { $0.isEstimated && $0.regime.isCharging })
+
+        Form {
+            Section {
+                HStack(spacing: 16) {
+                    LevelMetricTile(
+                        title: "Current Level",
+                        color: s.flow.state == .charging ? Palette.battery : Palette.system,
+                        dashed: false,
+                        value: Format.percent(s.displayPercent),
+                        note: s.live?.stateOfChargePercent.map { "True SoC \(Format.percent($0, decimals: 1))" }
+                    )
+                    LevelMetricTile(
+                        title: "\(hours)h Range",
+                        color: Palette.charger,
+                        dashed: false,
+                        value: rangeText(summary),
+                        note: deltaText(summary.netDeltaPercent)
+                    )
+                    LevelMetricTile(
+                        title: "Active Drain",
+                        color: Palette.system,
+                        dashed: false,
+                        value: summary.activeDrainPerHour.map(BatteryLevelTooltip.rateText) ?? Format.dash,
+                        note: summary.activeBatteryDuration >= 60 ? "\(Format.duration(seconds: summary.activeBatteryDuration)) active" : "No active drain"
+                    )
+                    LevelMetricTile(
+                        title: "Sleep Standby",
+                        color: Palette.neutral,
+                        dashed: true,
+                        value: summary.standbyDrainPerHour.map(BatteryLevelTooltip.rateText) ?? Format.dash,
+                        note: summary.inactiveBatteryDuration >= 60 ? "\(Format.duration(seconds: summary.inactiveBatteryDuration)) asleep" : "No sleep on battery"
+                    )
+                }
+                .padding(.vertical, 4)
+            }
+
+            Section {
+                HStack {
+                    Picker("Window", selection: $hours) {
+                        Text("1 hr").tag(1)
+                        Text("6 hr").tag(6)
+                        Text("12 hr").tag(12)
+                        Text("24 hr").tag(24)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    Spacer()
+                }
+                if timeline.points.count >= 2 {
+                    BatteryLevelChart(timeline: timeline, window: window, compact: false)
+                        .frame(height: 230)
+                    BatteryLevelLegend(timeline: timeline, compact: false)
+                    Text(hasEstimated
+                         ? "Solid lines show active usage and live charging; dashed lines indicate sleep or unmonitored spans (unobserved sleep charging follows a Li-ion CC/CV taper + hold model)."
+                         : "Solid lines show active usage and live charging; dashed lines over shaded spans indicate Mac sleep or unmonitored periods.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Collecting battery percentage history…")
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Battery Percentage (0–100%)")
+            }
+
+            Section("Activity & Charging Segments") {
+                if timeline.segments.isEmpty {
+                    Text("No segments recorded in this window yet").foregroundStyle(.secondary)
+                } else {
+                    Grid(alignment: .trailing, horizontalSpacing: 16, verticalSpacing: 5) {
+                        GridRow {
+                            Text("Period").gridColumnAlignment(.leading)
+                            Text("State").gridColumnAlignment(.leading)
+                            Text("Duration")
+                            Text("Level")
+                            Text("Rate")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        Divider()
+                        ForEach(timeline.segments.reversed()) { seg in
+                            let lowBat = seg.regime == .activeBattery && min(seg.startPercent, seg.endPercent) <= 20
+                            let style = BatteryLevelChart.visualStyle(for: seg.regime, lowBattery: lowBat)
+                            GridRow {
+                                Text("\(Format.clock(seg.start, seconds: false)) – \(Format.clock(seg.end, seconds: false))")
+                                    .gridColumnAlignment(.leading)
+                                HStack(spacing: 5) {
+                                    if style.dashed {
+                                        DashedLineKey(color: style.color)
+                                    } else {
+                                        LineKey(color: style.color)
+                                    }
+                                    Text(seg.regime.title + (seg.containsEstimatedCurve && seg.regime.isCharging ? " (CC/CV)" : ""))
+                                }
+                                .gridColumnAlignment(.leading)
+                                Text(Format.duration(seconds: seg.duration))
+                                Text("\(Int(seg.startPercent.rounded()))% → \(Int(seg.endPercent.rounded()))%")
+                                Text(seg.ratePerHour.map(BatteryLevelTooltip.rateText) ?? Format.dash)
+                            }
+                            .monospacedDigit()
+                        }
+                    }
+                    .textSelection(.enabled)
+                }
+                if let error = monitor.chargeLogError {
+                    Label("Failed to write charge log: \(error)", systemImage: "exclamationmark.triangle.fill")
+                        .labelStyle(WarningLabelStyle())
+                        .font(.caption)
+                }
+                Text(ChargeLog.defaultURL.path)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Battery Level")
+    }
+
+    private func rangeText(_ summary: ChargeWindowSummary) -> String {
+        guard let lo = summary.minPercent, let hi = summary.maxPercent else { return Format.dash }
+        return lo == hi ? "\(lo)%" : "\(lo)%–\(hi)%"
+    }
+
+    private func deltaText(_ delta: Int?) -> String? {
+        guard let delta else { return nil }
+        if delta == 0 { return "Net 0%" }
+        let sign = delta > 0 ? "+" : Format.minus
+        return "Net \(sign)\(abs(delta))%"
+    }
+}
+
+private struct LevelMetricTile: View {
+    let title: String
+    let color: Color
+    let dashed: Bool
+    let value: String
+    let note: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                if dashed {
+                    DashedLineKey(color: color)
+                } else {
+                    LineKey(color: color)
+                }
+                Text(title)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Text(value)
+                .font(.system(size: 22, weight: .semibold))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            if let note {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -418,7 +614,12 @@ struct ChargerSection: View {
             ].compactMap { $0 }
             Row("Family", Format.familyCode(c.familyCode),
                 note: familyNotes.isEmpty ? nil : familyNotes.joined(separator: " · "))
+            let legalNote: String? = {
+                guard let reg = c.vendorRegisteredName, reg != c.vendorName else { return nil }
+                return reg
+            }()
             let vidNotes = [
+                legalNote,
                 c.bcdDevice.map { "bcdDevice \(Format.hex16($0))" },
                 c.certStatXID.map { "XID \(String(format: "0x%08X", $0))" },
             ].compactMap { $0 }
@@ -461,22 +662,6 @@ struct ChargerSection: View {
             Row("PD Revision", Format.pdRevision(c.pdSpecRevision).map { "PD \($0)" } ?? Format.dash)
             if let modes = c.detectedSourceModesText {
                 Row("Detected Sources", modes, note: "PortControllerSrcTypes (D<p>ST / Rp / BrickID)")
-            }
-            if let cable = c.cableSummary {
-                let cableNote: String = {
-                    if c.cableIdentity != nil || c.cableVendorID != nil {
-                        let idParts = [
-                            c.cableVendorID.map { "VID \(Format.hex16($0))\(c.cableVendorName.map { " (\($0))" } ?? "")" },
-                            c.cableProductID.map { "PID \(Format.hex16($0))" },
-                        ].compactMap { $0 }
-                        return idParts.isEmpty ? "Decoded from SOP' cable eMarker" : "SOP' eMarker · " + idParts.joined(separator: " ")
-                    }
-                    if (c.statusPortRole ?? Format.powerRole(c.portPowerRole)) == "Sink", c.statusDataRole == "UFP" {
-                        return "eMarker (SOP') requires host VCONN; owned by wall charger"
-                    }
-                    return "Reported by port controller"
-                }()
-                Row("Cable / eMarker", cable, note: cableNote)
             }
             let capTags = capabilityTags(for: c)
             if !capTags.isEmpty {

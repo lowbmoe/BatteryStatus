@@ -22,7 +22,7 @@ public enum BatteryRegistryReader {
     }
 }
 
-/// Reads physical USB-C / MagSafe `IOPort` nodes and their USB-PD `CC` / `SOP` / `SOP'` children from the IORegistry.
+/// Reads physical USB-C / MagSafe `IOPort` nodes and their USB-PD `CC` / `SOP` children from the IORegistry.
 public enum IOPortReader {
     public static func read() -> (ports: [PhysicalPortInfo], raw: [RawEntry]) {
         var iterator: io_iterator_t = 0
@@ -50,7 +50,6 @@ public enum IOPortReader {
             var powerInProps: [String: Any]?
             var ccProps: [String: Any]?
             var sopProps: [String: Any]?
-            var sopPrimeProps: [String: Any]?
 
             for child in children(of: service) {
                 defer { IOObjectRelease(child) }
@@ -64,9 +63,7 @@ public enum IOPortReader {
                         let gCls = className(of: grand)
                         guard let gProps = properties(of: grand) else { continue }
                         let addr = PV.string(gProps["AddressDescription"]) ?? PV.string(gProps["Address Description"]) ?? ""
-                        if gCls == "IOPortTransportComponentCCUSBPDSOPp" || addr == "SOP'" || addr == "SOPp" || gCls.contains("SOPPrime") {
-                            sopPrimeProps = gProps
-                        } else if gCls == "IOPortTransportComponentCCUSBPDSOP" || addr == "SOP" {
+                        if gCls == "IOPortTransportComponentCCUSBPDSOP" || addr == "SOP" {
                             sopProps = gProps
                         }
                     }
@@ -75,7 +72,7 @@ public enum IOPortReader {
 
             guard let parsed = IOPortParser.parse(portProps: portProps, parentRID: parentRID,
                                                   powerInProps: powerInProps, ccProps: ccProps,
-                                                  sopProps: sopProps, sopPrimeProps: sopPrimeProps) else {
+                                                  sopProps: sopProps) else {
                 continue
             }
             ports.append(parsed)
@@ -100,14 +97,6 @@ public enum IOPortReader {
                 if !sop.vdos.isEmpty {
                     let words = sop.vdos.map { String(format: "0x%08X", $0) }.joined(separator: ", ")
                     raw.append(RawEntry(key: "\(prefix).SOP.VDOs", value: "[\(words)]"))
-                }
-            }
-            if let sopP = parsed.cableSOPPrime {
-                if let v = sopP.vendorID { raw.append(RawEntry(key: "\(prefix).SOPp.VendorID", value: Format.hex16(v))) }
-                if let p = sopP.productID { raw.append(RawEntry(key: "\(prefix).SOPp.ProductID", value: Format.hex16(p))) }
-                if let pt = sopP.productTypeDescription { raw.append(RawEntry(key: "\(prefix).SOPp.ProductType", value: pt)) }
-                if let cable = sopP.cableVDO {
-                    raw.append(RawEntry(key: "\(prefix).SOPp.Cable", value: cable.summary))
                 }
             }
         }
@@ -233,5 +222,209 @@ public enum SystemProfilerReader {
     public static func fetch(timeout: TimeInterval = 10) async -> AppleReport? {
         guard let data = await fetchData(timeout: timeout) else { return nil }
         return AppleReport.parse(data)
+    }
+}
+
+/// Reads macOS `powerd` ASL archives (`/var/log/powermanagement/YYYY.MM.DD.asl`) to backfill
+/// 24-hour battery percentage, Clamshell/Idle Sleep, DarkWake, and AC/Battery transitions.
+/// Strictly read-only and non-root; returns `[]` when unavailable or sandboxed.
+public enum PowerManagementLogReader {
+    private final class ProcessBox: @unchecked Sendable {
+        let process = Process()
+    }
+
+    public static let defaultDirectory = URL(fileURLWithPath: "/var/log/powermanagement", isDirectory: true)
+
+    /// Asynchronously reads recent battery-percentage checkpoints since `since` (keeping one
+    /// immediately preceding anchor point when available so chart left edges stay continuous).
+    public static func fetchRecent(since: Date, now: Date = Date(),
+                                   directory: URL = defaultDirectory,
+                                   timeoutPerFile: TimeInterval = 5) async -> [ChargeEntry] {
+        let files = candidateFiles(since: since, now: now, directory: directory)
+        guard !files.isEmpty else { return [] }
+
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                var rawChunks: [String] = []
+                for file in files {
+                    if let chunk = runSyslog(file: file, timeout: timeoutPerFile) {
+                        rawChunks.append(chunk)
+                    }
+                }
+                let combined = rawChunks.joined(separator: "\n")
+                continuation.resume(returning: parseASLOutput(combined, since: since))
+            }
+        }
+    }
+
+    public static func candidateFiles(since: Date, now: Date, directory: URL,
+                                      calendar: Calendar = .current) -> [URL] {
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy.MM.dd"
+
+        var names: [String] = []
+        var cursor = calendar.startOfDay(for: since.addingTimeInterval(-3600))
+        let endDay = calendar.startOfDay(for: now.addingTimeInterval(86_400))
+        while cursor <= endDay {
+            let name = "\(formatter.string(from: cursor)).asl"
+            if !names.contains(name) { names.append(name) }
+            guard let next = calendar.date(byAdding: .day, value: 1, to: cursor) else { break }
+            cursor = next
+        }
+        return names
+            .map { directory.appendingPathComponent($0) }
+            .filter { FileManager.default.isReadableFile(atPath: $0.path) }
+    }
+
+    private static func runSyslog(file: URL, timeout: TimeInterval) -> String? {
+        let box = ProcessBox()
+        let pipe = Pipe()
+        box.process.executableURL = URL(fileURLWithPath: "/usr/bin/syslog")
+        box.process.arguments = ["-f", file.path, "-F", "raw"]
+        box.process.standardOutput = pipe
+        box.process.standardError = FileHandle.nullDevice
+        do {
+            try box.process.run()
+        } catch {
+            return nil
+        }
+        let killer = DispatchWorkItem { if box.process.isRunning { box.process.terminate() } }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: killer)
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        box.process.waitUntilExit()
+        killer.cancel()
+        guard box.process.terminationReason == .exit && box.process.terminationStatus == 0 else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// Parses `syslog -F raw` output from `powerd` ASL files into ordered `ChargeEntry` records.
+    public static func parseASLOutput(_ text: String, since: Date? = nil) -> [ChargeEntry] {
+        var all: [ChargeEntry] = []
+        var inSleepSession = false
+
+        for lineSub in text.split(separator: "\n") {
+            let line = String(lineSub)
+            guard line.hasPrefix("[") else { continue }
+            // Fast pre-filter: skip high-volumeVideo/Audio assertion Created/Released lines.
+            guard line.contains("batterypercentage") || line.contains("Action Summary") || line.contains("domain Start]") else {
+                continue
+            }
+            let fields = parseBracketFields(line)
+            guard let timeStr = fields["Time"], let ts = TimeInterval(timeStr) else { continue }
+            let date = Date(timeIntervalSince1970: ts)
+            let domain = fields["com.apple.iokit.domain"] ?? ""
+
+            switch domain {
+            case "Start":
+                inSleepSession = false
+
+            case "Sleep":
+                inSleepSession = true
+                if let pct = fields["batterypercentage"].flatMap(Int.init), (0...100).contains(pct) {
+                    let isAC = isACPowerSource(fields["powersource"])
+                    all.append(ChargeEntry(time: date, percent: pct, pluggedIn: isAC,
+                                           charging: isAC && pct < 100, event: .sleep))
+                }
+
+            case "DarkWake":
+                inSleepSession = true
+                if let pct = fields["batterypercentage"].flatMap(Int.init), (0...100).contains(pct) {
+                    let isAC = isACPowerSource(fields["powersource"])
+                    all.append(ChargeEntry(time: date, percent: pct, pluggedIn: isAC,
+                                           charging: isAC && pct < 100, event: .darkWake))
+                }
+
+            case "Wake":
+                inSleepSession = false
+                if let pct = fields["batterypercentage"].flatMap(Int.init), (0...100).contains(pct) {
+                    let isAC = isACPowerSource(fields["powersource"])
+                    all.append(ChargeEntry(time: date, percent: pct, pluggedIn: isAC,
+                                           charging: isAC && pct < 100, event: .wake))
+                }
+
+            case "Assertions":
+                guard fields["Action"] == "Summary",
+                      let message = fields["Message"],
+                      let summary = parseSummaryCharge(message) else { continue }
+                let ev: ChargePointEvent = inSleepSession ? .darkWake : .system
+                all.append(ChargeEntry(time: date, percent: summary.percent, pluggedIn: summary.isAC,
+                                       charging: summary.isAC && summary.percent < 100, event: ev))
+
+            default:
+                break
+            }
+        }
+
+        let normalized = ChargeLog.normalized(all)
+        guard let since else { return normalized }
+        guard let firstIdx = normalized.firstIndex(where: { $0.time >= since }) else {
+            return normalized.last.map { [$0] } ?? []
+        }
+        // Keep one anchor entry immediately preceding `since` so window left edges interpolate cleanly.
+        let startIdx = max(0, firstIdx - 1)
+        return Array(normalized[startIdx...])
+    }
+
+    /// Bracket-depth-aware parser for `[key value]` pairs in `syslog -F raw` lines
+    /// (handles nested brackets inside `[Message Summary- [System: ...] Using Batt(Charge: 92)]`).
+    static func parseBracketFields(_ line: String) -> [String: String] {
+        var out: [String: String] = [:]
+        var depth = 0
+        var tokenStart: String.Index?
+        var idx = line.startIndex
+        while idx < line.endIndex {
+            let ch = line[idx]
+            if ch == "[" {
+                if depth == 0 {
+                    tokenStart = line.index(after: idx)
+                }
+                depth += 1
+            } else if ch == "]" && depth > 0 {
+                depth -= 1
+                if depth == 0, let start = tokenStart {
+                    let content = line[start..<idx]
+                    if let space = content.firstIndex(of: " ") {
+                        let key = String(content[..<space])
+                        let val = String(content[content.index(after: space)...])
+                        out[key] = val
+                    }
+                    tokenStart = nil
+                }
+            }
+            idx = line.index(after: idx)
+        }
+        return out
+    }
+
+    /// Extracts `(isAC, percent)` from `Summary- [...] Using AC(Charge: 81)` or `Using Batt (Charge:92%)`.
+    /// Strictly requires the closing `)` so `powerd` lines truncated mid-number (`Charge: 9`) are rejected.
+    static func parseSummaryCharge(_ message: String) -> (isAC: Bool, percent: Int)? {
+        guard let usingRange = message.range(of: "Using ", options: [.backwards]) else { return nil }
+        let tail = message[usingRange.upperBound...]
+        let isAC: Bool
+        if tail.hasPrefix("AC") {
+            isAC = true
+        } else if tail.hasPrefix("Batt") || tail.hasPrefix("BATT") {
+            isAC = false
+        } else {
+            return nil
+        }
+        guard let chargeRange = tail.range(of: "Charge:"),
+              let closeParen = tail[chargeRange.upperBound...].firstIndex(of: ")") else {
+            return nil
+        }
+        var numSlice = tail[chargeRange.upperBound..<closeParen]
+            .trimmingCharacters(in: .whitespaces)
+        if numSlice.hasSuffix("%") { numSlice.removeLast() }
+        guard let pct = Int(numSlice), (0...100).contains(pct) else { return nil }
+        return (isAC, pct)
+    }
+
+    private static func isACPowerSource(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        return raw.uppercased().contains("AC")
     }
 }

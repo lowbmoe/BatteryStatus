@@ -123,7 +123,7 @@ struct USBPDTests {
         #expect(USBPD.decodeSourceFlags(0xC9A4_2D64) == nil)
     }
 
-    @Test func decodeIdentityHeaderAndCableVDO() throws {
+    @Test func decodeIdentityHeader() {
         // Real Anker 100W SOP VDO[0]: <1a29c001> LE = 0x01C0291A
         let id = USBPD.decodeIdentityHeader(0x01C0_291A)
         #expect(id.vendorID == 0x291A)
@@ -134,16 +134,61 @@ struct USBPDTests {
         #expect(id.productTypeName == "Power Brick")
         #expect(id.connectorType == 2)
         #expect(id.connectorTypeName == "USB-C Receptacle")
+    }
 
-        // Passive EPR 240W 5A USB4 Gen 3 cable eMarker (UFP type 3, EPR bit 11, 5A bits 6:5=2, speed 3)
-        let passiveHeader: UInt32 = (3 << 27) | 0x05AC
-        let passiveVDO: UInt32 = (1 << 11) | (2 << 5) | 3
-        let cable = try #require(USBPD.decodeCableVDO(idHeader: passiveHeader, cableVDO: passiveVDO))
-        #expect(!cable.isActive)
-        #expect(cable.maxCurrentA == 5)
-        #expect(cable.eprCapable)
-        #expect(cable.maxPowerW == 240)
-        #expect(cable.usbSpeed == "USB4 Gen 3")
-        #expect(cable.summary == "Passive · 5A · EPR 240W · USB4 Gen 3")
+    @Test func usbVendorLookupCoversCuratedAndFullUSBIFDatabase() {
+        #expect(USBVendor.databaseCount > 13_000)
+
+        // Curated short names + official USB-IF registered names
+        #expect(USBVendor.name(0x05AC) == "Apple")
+        #expect(USBVendor.registeredName(0x05AC) == "Apple")
+        #expect(USBVendor.name(0x291A) == "Anker")
+        #expect(USBVendor.registeredName(0x291A) == "Anker Innovations Limited")
+        #expect(USBVendor.name(0x22D9) == "OPPO")
+        #expect(USBVendor.registeredName(0x22D9) == "GuangDong OPPO Mobile Telecommunications Corp., Ltd.")
+        #expect(USBVendor.name(0x2A70) == "OnePlus")
+        #expect(USBVendor.name(0x2D95) == "vivo")
+        #expect(USBVendor.name(0x2717) == "Xiaomi")
+        #expect(USBVendor.name(0x12D1) == "Huawei")
+        #expect(USBVendor.name(0x2B89) == "UGREEN")
+        #expect(USBVendor.name(0x315B) == "Baseus")
+        #expect(USBVendor.name(0x2B01) == "ZMI")
+        #expect(USBVendor.name(0x2E99) == "Hynetek")
+        #expect(USBVendor.name(0x311C) == "Southchip")
+        #expect(USBVendor.name(0x2E87) == "Injoinic")
+        #expect(USBVendor.name(0x1A86) == "WCH")
+        #expect(USBVendor.name(0x8086) == "Intel")
+
+        // Uncurated entries fall back to trimmed USB-IF registered names
+        #expect(USBVendor.registeredName(0x0001) == "Fry's Electronics - OBSOLETE")
+        #expect(USBVendor.name(0x0001) == "Fry's Electronics")
+        #expect(USBVendor.registeredName(0x3678) == "(Silkland) Shenzhen Guanhai Technology Co., Ltd.")
+        #expect(USBVendor.name(0x3678) == "(Silkland) Shenzhen Guanhai Technology")
+        #expect(USBVendor.registeredName(0xFFFF) == "Taiwan OEM - OBSOLETE")
+        #expect(USBVendor.name(0xFFFF) == "Taiwan OEM")
+
+        // Out-of-range and unassigned VIDs return nil
+        #expect(USBVendor.name(0) == nil)
+        #expect(USBVendor.name(-1) == nil)
+        #expect(USBVendor.name(0x10000) == nil)
+        #expect(USBVendor.registeredName(0x0005) == nil)
+
+        // Every single record in USBVendorDatabase must be strictly sorted and binary-searchable
+        var lineCount = 0
+        var prevVID: Int = -1
+        let raw = String(describing: USBVendorDatabase.packedEntries)
+        for line in raw.split(separator: "\n") {
+            let parts = line.split(separator: "\t", maxSplits: 1)
+            #expect(parts.count == 2)
+            guard let vid = Int(parts[0], radix: 16) else {
+                Issue.record("Invalid hex VID in USBVendorDatabase: \(parts[0])")
+                continue
+            }
+            #expect(vid > prevVID)
+            #expect(USBVendor.registeredName(vid) == String(parts[1]))
+            prevVID = vid
+            lineCount += 1
+        }
+        #expect(lineCount == USBVendor.databaseCount)
     }
 }

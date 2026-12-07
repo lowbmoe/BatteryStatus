@@ -12,7 +12,15 @@ struct PowerChart: View {
     var compact = false
     var style: PowerChartStyle = .flow
 
+    private struct ScopedDomain: Equatable {
+        let spanSeconds: Int
+        let domain: HistoryMath.AxisDomain
+    }
+
     @State private var selectedTime: Date?
+    @State private var stabilizedFlowY: ScopedDomain?
+    @State private var stabilizedTopY: ScopedDomain?
+    @State private var stabilizedBatY: ScopedDomain?
 
     private struct LinePoint: Identifiable {
         let id: Int
@@ -33,20 +41,23 @@ struct PowerChart: View {
 
     var body: some View {
         let visible = points.filter { window.contains($0.time) }
+        let spanSeconds = Int(window.upperBound.timeIntervalSince(window.lowerBound).rounded())
         let x = HistoryMath.timeTicks(from: window.lowerBound, to: window.upperBound, maxTicks: compact ? 4 : 6)
         switch style {
         case .flow:
-            flowChart(visible: visible, x: x)
+            flowChart(visible: visible, x: x, spanSeconds: spanSeconds)
         case .split:
-            splitChart(visible: visible, x: x)
+            splitChart(visible: visible, x: x, spanSeconds: spanSeconds)
         }
     }
 
     // MARK: - Style A: Stacked all-positive Power Flow (≥ 0 W)
 
-    private func flowChart(visible: [HistoryPoint], x: (ticks: [Date], step: TimeInterval)) -> some View {
+    private func flowChart(visible: [HistoryPoint], x: (ticks: [Date], step: TimeInterval), spanSeconds: Int) -> some View {
         let (bands, lines, maxVal) = Self.flowMarks(visible)
-        let y = HistoryMath.niceDomain([0, maxVal], maxIntervals: compact ? 4 : 6)
+        let previousY = stabilizedFlowY?.spanSeconds == spanSeconds ? stabilizedFlowY?.domain : nil
+        let y = HistoryMath.stabilizedDomain([0, maxVal], previous: previousY, maxIntervals: compact ? 4 : 6)
+        let scopedY = ScopedDomain(spanSeconds: spanSeconds, domain: y)
 
         return Chart {
             RuleMark(y: .value("Zero", 0))
@@ -82,16 +93,21 @@ struct PowerChart: View {
         .chartYScale(domain: y.lower...y.upper)
         .chartXAxis { xAxisMarks(x: x, showLabels: true) }
         .chartYAxis { yAxisMarks(y: y, signed: false) }
+        .onChange(of: scopedY, initial: true) { _, next in stabilizedFlowY = next }
         .accessibilityLabel("Power flow chart in watts")
     }
 
     // MARK: - Style B: Synchronized Split Tracks (System/Charger + ±Battery)
 
-    private func splitChart(visible: [HistoryPoint], x: (ticks: [Date], step: TimeInterval)) -> some View {
+    private func splitChart(visible: [HistoryPoint], x: (ticks: [Date], step: TimeInterval), spanSeconds: Int) -> some View {
         let (topBands, topLines, topMax) = Self.topTrackMarks(visible)
-        let topY = HistoryMath.niceDomain([0, topMax], maxIntervals: compact ? 3 : 4)
+        let previousTopY = stabilizedTopY?.spanSeconds == spanSeconds ? stabilizedTopY?.domain : nil
+        let topY = HistoryMath.stabilizedDomain([0, topMax], previous: previousTopY, maxIntervals: compact ? 3 : 4)
+        let scopedTopY = ScopedDomain(spanSeconds: spanSeconds, domain: topY)
         let (batAreas, batLines, batValues) = Self.batteryTrackMarks(visible)
-        let batY = HistoryMath.niceDomain(batValues, maxIntervals: compact ? 2 : 4, minimumSpan: 10)
+        let previousBatY = stabilizedBatY?.spanSeconds == spanSeconds ? stabilizedBatY?.domain : nil
+        let batY = HistoryMath.stabilizedDomain(batValues, previous: previousBatY, maxIntervals: compact ? 2 : 4, minimumSpan: 10)
+        let scopedBatY = ScopedDomain(spanSeconds: spanSeconds, domain: batY)
         let selected = nearest(to: selectedTime, in: visible)
 
         return VStack(alignment: .leading, spacing: compact ? 10 : 6) {
@@ -174,6 +190,8 @@ struct PowerChart: View {
             .chartYAxis { yAxisMarks(y: batY, signed: true) }
             .frame(height: compact ? 50 : 102)
         }
+        .onChange(of: scopedTopY, initial: true) { _, next in stabilizedTopY = next }
+        .onChange(of: scopedBatY, initial: true) { _, next in stabilizedBatY = next }
         .accessibilityLabel("Split power chart in watts")
     }
 
@@ -192,7 +210,7 @@ struct PowerChart: View {
     }
 
     @AxisContentBuilder
-    private func yAxisMarks(y: (lower: Double, upper: Double, step: Double), signed: Bool) -> some AxisContent {
+    private func yAxisMarks(y: HistoryMath.AxisDomain, signed: Bool) -> some AxisContent {
         AxisMarks(position: .leading, values: Array(stride(from: y.lower, through: y.upper, by: y.step))) { value in
             AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5)).foregroundStyle(Palette.grid)
             AxisValueLabel {
@@ -399,36 +417,35 @@ struct PowerChart: View {
                                        start: min(entry.value, 0), end: 0))
             }
 
-            // Emit sign-colored line segments (green for ≥ 0, amber for ≤ 0).
-            var subIdx = 0
-            var curSign: Bool? = nil
-            var buf: [(Date, Double)] = []
-            func flushLine() {
-                guard buf.count >= 2, let positive = curSign else { buf.removeAll(); return }
-                let color = positive ? Palette.battery : Palette.warning
-                let seg = "bat-\(segIdx)-\(subIdx)"
-                subIdx += 1
-                for (t, v) in buf {
-                    lines.append(LinePoint(id: lines.count, color: color, segment: seg, time: t, value: v))
+            // Emit sign-colored line segments (green for ≥ 0, amber for < 0) per elementary edge.
+            if expanded.count >= 2 {
+                var subIdx = 0
+                var curPositive: Bool? = nil
+                var buf: [(Date, Double)] = []
+                func flushLine() {
+                    guard buf.count >= 2, let positive = curPositive else { buf.removeAll(); return }
+                    let color = positive ? Palette.battery : Palette.warning
+                    let seg = "bat-\(segIdx)-\(subIdx)"
+                    subIdx += 1
+                    for (t, v) in buf {
+                        lines.append(LinePoint(id: lines.count, color: color, segment: seg, time: t, value: v))
+                    }
+                    buf.removeAll()
                 }
-                buf.removeAll()
+                for k in 0..<(expanded.count - 1) {
+                    let a = expanded[k]
+                    let b = expanded[k + 1]
+                    let edgePositive = min(a.value, b.value) >= 0
+                    if curPositive != edgePositive {
+                        flushLine()
+                        curPositive = edgePositive
+                        buf = [(a.time, a.value), (b.time, b.value)]
+                    } else {
+                        buf.append((b.time, b.value))
+                    }
+                }
+                flushLine()
             }
-            for entry in expanded {
-                if entry.value == 0 {
-                    buf.append((entry.time, 0))
-                    flushLine()
-                    curSign = nil
-                    buf = [(entry.time, 0)]
-                    continue
-                }
-                let positive = entry.value > 0
-                if let s = curSign, s != positive {
-                    flushLine()
-                }
-                curSign = positive
-                buf.append((entry.time, entry.value))
-            }
-            flushLine()
         }
 
         return (areas, lines, values)

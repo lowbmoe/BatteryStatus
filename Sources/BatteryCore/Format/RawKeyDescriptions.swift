@@ -333,8 +333,6 @@ public enum RawKeyDescriptions {
         "bcdDevice": "USB-PD partner device release number (SOP Product VDO)",
         "SpecRevision": "USB-PD partner specification revision reported by IOPort",
         "VDOs": "Raw 32-bit USB-PD Discover Identity Vendor Defined Objects (SOP)",
-        "Cable": "Decoded USB-PD cable eMarker capabilities (SOP')",
-        "ProductType": "USB-PD cable eMarker product type description (SOP')",
         "StatusReg": "Raw 32-bit Ace/HPM port Status Register (plug, orientation, power/data roles)",
         "DataStatusReg": "Raw Ace/HPM port Data Status Register",
     ]

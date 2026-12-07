@@ -7,26 +7,35 @@ struct PanelView: View {
     let monitor: PowerMonitor
 
     var body: some View {
-        PanelContent(snapshot: monitor.display, history: monitor.history.recent(seconds: 600))
+        PanelContent(snapshot: monitor.display,
+                     history: monitor.history.recent(seconds: 600, now: monitor.display.time),
+                     chargeEntries: monitor.chargeEntries)
     }
 }
 
-/// Panel layout for one snapshot and the last 10 minutes of history.
+/// Panel layout for one snapshot, 10-minute power history, and 24-hour battery percentage history.
 struct PanelContent: View {
     let snapshot: Snapshot
     let history: [HistoryPoint]
+    var chargeEntries: [ChargeEntry] = []
     var chartStyleOverride: PowerChartStyle?
+    var historyModeOverride: PanelHistoryMode?
     @AppStorage(SettingsKey.chartStyle) private var storedChartStyle: PowerChartStyle = .flow
+    @AppStorage(SettingsKey.panelHistoryMode) private var storedHistoryMode: PanelHistoryMode = .power
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         let s = snapshot
         let style = chartStyleOverride ?? storedChartStyle
+        let activeMode = historyModeOverride ?? storedHistoryMode
         VStack(alignment: .leading, spacing: 12) {
             StatusHeader(snapshot: s)
             HeroPower(snapshot: s)
             FlowBreakdown(snapshot: s)
-            MiniHistory(history: history, flow: s.flow, now: s.time, style: style)
+            MiniHistory(snapshot: s, history: history, chargeEntries: chargeEntries,
+                        style: style, mode: activeMode,
+                        canSwitchMode: historyModeOverride == nil,
+                        storedMode: $storedHistoryMode)
             Divider()
             ChargerSummary(snapshot: s)
             Divider()
@@ -190,32 +199,67 @@ struct MeterRow: View {
 }
 
 private struct MiniHistory: View {
+    let snapshot: Snapshot
     let history: [HistoryPoint]
-    let flow: PowerFlow
-    let now: Date
+    let chargeEntries: [ChargeEntry]
     let style: PowerChartStyle
+    let mode: PanelHistoryMode
+    let canSwitchMode: Bool
+    @Binding var storedMode: PanelHistoryMode
 
     var body: some View {
-        let points = HistoryMath.downsample(history, maxPoints: 300)
+        let now = snapshot.time
+        let flow = snapshot.flow
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text("Last 10 Minutes (W)").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-            }
-            if points.count >= 2 {
-                if style == .flow {
-                    PowerChart(points: points, window: now.addingTimeInterval(-600)...now, compact: true, style: style)
-                        .frame(height: 90)
-                } else {
-                    PowerChart(points: points, window: now.addingTimeInterval(-600)...now, compact: true, style: style)
-                }
-            } else {
-                Text("Collecting data…")
+                Text(mode == .power ? "Last 10 Minutes (W)" : "Last 24 Hours (%)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 90)
+                Spacer()
+                if canSwitchMode {
+                    Picker("Chart", selection: $storedMode) {
+                        ForEach(PanelHistoryMode.allCases) { m in
+                            Text(m.shortTitle).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.mini)
+                    .fixedSize()
+                }
             }
-            PowerLegend(flow: flow, visible: points.presentSeries.isEmpty ? [.system, .battery] : points.presentSeries, style: style)
+            switch mode {
+            case .power:
+                let points = HistoryMath.downsample(history, maxPoints: 300, windowSpan: 600)
+                if points.count >= 2 {
+                    if style == .flow {
+                        PowerChart(points: points, window: now.addingTimeInterval(-600)...now, compact: true, style: style)
+                            .frame(height: 90)
+                    } else {
+                        PowerChart(points: points, window: now.addingTimeInterval(-600)...now, compact: true, style: style)
+                    }
+                } else {
+                    Text("Collecting data…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 90)
+                }
+                PowerLegend(flow: flow, visible: points.presentSeries.isEmpty ? [.system, .battery] : points.presentSeries, style: style)
+
+            case .level:
+                let window = now.addingTimeInterval(-86_400)...now
+                let timeline = ChargeHistoryMath.buildTimeline(entries: chargeEntries, window: window, liveSnapshot: snapshot)
+                if timeline.points.count >= 2 {
+                    BatteryLevelChart(timeline: timeline, window: window, compact: true)
+                        .frame(height: 90)
+                } else {
+                    Text("Collecting 24h battery history…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 90)
+                }
+                BatteryLevelLegend(timeline: timeline, compact: true)
+            }
         }
     }
 }

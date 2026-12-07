@@ -44,10 +44,21 @@ enum SnapshotRenderer {
             let mode = dark ? "dark" : "light"
             try await render(PanelView(monitor: monitor), width: 360, dark: dark, to: file("panel-live-\(mode)"))
             for s in scenarios {
-                try await render(PanelContent(snapshot: s.snapshot, history: s.history, chartStyleOverride: .flow),
+                try await render(PanelContent(snapshot: s.snapshot, history: s.history, chargeEntries: s.chargeEntries,
+                                              chartStyleOverride: .flow),
                                  width: 360, dark: dark, to: file("panel-\(s.name)-flow-\(mode)"))
-                try await render(PanelContent(snapshot: s.snapshot, history: s.history, chartStyleOverride: .split),
+                try await render(PanelContent(snapshot: s.snapshot, history: s.history, chargeEntries: s.chargeEntries,
+                                              chartStyleOverride: .split),
                                  width: 360, dark: dark, to: file("panel-\(s.name)-split-\(mode)"))
+            }
+            if let charging = scenarios.first {
+                try await render(PanelContent(snapshot: charging.snapshot, history: charging.history,
+                                              chargeEntries: charging.chargeEntries, historyModeOverride: .level),
+                                 width: 360, dark: dark, to: file("panel-charging-level-\(mode)"))
+                try await render(NavigationStack {
+                    BatteryLevelSection(monitor: monitor, entriesOverride: charging.chargeEntries,
+                                        snapshotOverride: charging.snapshot)
+                }, width: 680, height: 760, dark: dark, to: file("details-level-synthetic-\(mode)"))
             }
             for section in DetailSection.allCases {
                 try await render(DetailsView(monitor: monitor, initialSection: section, chartStyleOverride: .flow),
@@ -113,6 +124,7 @@ private struct Scenario {
     let name: String
     let snapshot: Snapshot
     let history: [HistoryPoint]
+    let chargeEntries: [ChargeEntry]
     let session: ChargeSession?
 
     static func all(from live: Snapshot) -> [Scenario] {
@@ -133,8 +145,6 @@ private struct Scenario {
         big.portIndex = 2
         big.portName = "USB-C #3"
         big.plugOrientation = 2
-        big.activeCable = false
-        big.opticalCable = false
         big.statusPortRole = "Sink"
         big.statusDataRole = "UFP"
         big.statusRegHex = "0x100C901D"
@@ -261,7 +271,40 @@ private struct Scenario {
             session.add(adapterW: p.adapterW, batteryW: p.batteryW, dt: 1,
                         adapterV: v, adapterA: (p.adapterW ?? 0) / v)
         }
-        return Scenario(name: name, snapshot: snapshot, history: history, session: session)
+        let chargeEntries = syntheticChargeHistory(endingAt: now, endPercent: percent, endCharging: charging)
+        return Scenario(name: name, snapshot: snapshot, history: history, chargeEntries: chargeEntries, session: session)
+    }
+
+    /// Realistic 24-hour trajectory covering:
+    /// 1) Evening active battery use (`84% → 58%`)
+    /// 2) Overnight lid-closed sleep on battery (`58% → 55%`)
+    /// 3) Morning heavy battery drain below 20% (`55% → 14%`)
+    /// 4) Unmonitored lid-closed sleep while plugged in (`14% → 100%`, demonstrating CC/CV + hold)
+    /// 5) Afternoon active battery use (`100% → 44%`) + current state up to `now`
+    private static func syntheticChargeHistory(endingAt now: Date, endPercent: Int, endCharging: Bool) -> [ChargeEntry] {
+        func at(_ hoursAgo: Double, _ pct: Int, ac: Bool, chg: Bool, ev: ChargePointEvent = .system) -> ChargeEntry {
+            ChargeEntry(time: now.addingTimeInterval(-hoursAgo * 3600), percent: pct,
+                        pluggedIn: ac, charging: chg, event: ev)
+        }
+        return [
+            at(24.0, 84, ac: false, chg: false),
+            at(22.2, 69, ac: false, chg: false),
+            at(20.5, 58, ac: false, chg: false, ev: .sleep),
+            at(17.0, 56, ac: false, chg: false, ev: .darkWake),
+            at(13.5, 55, ac: false, chg: false, ev: .wake),
+            at(12.3, 34, ac: false, chg: false),
+            at(11.3, 14, ac: false, chg: false),
+            at(11.2, 14, ac: true, chg: true, ev: .sleep),
+            at(6.5, 100, ac: true, chg: false, ev: .wake),
+            at(5.8, 100, ac: true, chg: false),
+            at(5.7, 99, ac: false, chg: false),
+            at(4.0, 74, ac: false, chg: false),
+            at(2.5, 56, ac: false, chg: false),
+            at(1.2, 44, ac: false, chg: false),
+            at(1.15, 44, ac: true, chg: endCharging),
+            at(0.6, endCharging ? min(endPercent, 60) : endPercent, ac: true, chg: endCharging),
+            at(0.0, endPercent, ac: true, chg: endCharging),
+        ]
     }
 }
 

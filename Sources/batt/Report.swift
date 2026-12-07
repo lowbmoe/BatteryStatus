@@ -115,7 +115,6 @@ enum Report {
             thirdParts.append(id)
         }
         if let pType = c.partnerIdentity?.productTypeName { thirdParts.append(pType) }
-        if let cable = c.cableSummary { thirdParts.append(cable) }
         if !thirdParts.isEmpty { lines.append(("", thirdParts.joined(separator: " · "))) }
 
         var fourthParts: [String] = []

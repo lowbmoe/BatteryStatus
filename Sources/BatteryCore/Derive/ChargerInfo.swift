@@ -66,12 +66,6 @@ public struct ChargerInfo: Sendable, Codable, Equatable {
     public var portName: String?
     /// `1` = CC1, `2` = CC2.
     public var plugOrientation: Int?
-    public var activeCable: Bool?
-    public var opticalCable: Bool?
-    public var cableIdentity: PDCableVDO?
-    public var cableProductType: String?
-    public var cableVendorID: Int?
-    public var cableProductID: Int?
     public var statusPortRole: String?
     public var statusDataRole: String?
     public var statusRegHex: String?
@@ -156,6 +150,7 @@ public struct ChargerInfo: Sendable, Codable, Equatable {
     }
 
     public var vendorName: String? { vendorID.flatMap(USBVendor.name) }
+    public var vendorRegisteredName: String? { vendorID.flatMap(USBVendor.registeredName) }
 
     public var familyName: String? { familyCode.flatMap(AdapterFamilyCode.name) }
 
@@ -166,17 +161,6 @@ public struct ChargerInfo: Sendable, Codable, Equatable {
         default: return nil
         }
     }
-
-    public var cableSummary: String? {
-        if let cableIdentity { return cableIdentity.summary }
-        if let cableProductType { return cableProductType }
-        if opticalCable == true { return "Optical Cable" }
-        if activeCable == true { return "Active Cable" }
-        if activeCable == false { return "Passive Copper" }
-        return nil
-    }
-
-    public var cableVendorName: String? { cableVendorID.flatMap(USBVendor.name) }
 
     /// Decoded `PortControllerSrcTypes` (`D<p>ST`) with optional `D<p>Rp` / `D<p>BI` current labels.
     public var detectedSourceModesText: String? {
@@ -201,42 +185,6 @@ public struct ChargerInfo: Sendable, Codable, Equatable {
         let unknown = srcTypes & ~0x7
         if unknown != 0 { parts.append(String(format: "0x%X", unknown)) }
         return parts.joined(separator: " · ")
-    }
-}
-
-public enum USBVendor {
-    /// Verified official USB-IF vendor IDs for common charger, dock, display, and PD-controller makers.
-    public static func name(_ id: Int) -> String? {
-        switch id {
-        case 0x03F0: return "HP"
-        case 0x0424: return "Microchip"
-        case 0x043E: return "LG"
-        case 0x0451: return "Texas Instruments"
-        case 0x045E: return "Microsoft"
-        case 0x0483: return "STMicroelectronics"
-        case 0x04B4: return "Infineon"
-        case 0x04E8: return "Samsung"
-        case 0x0502: return "Acer"
-        case 0x050D: return "Belkin"
-        case 0x054C: return "Sony"
-        case 0x05AC: return "Apple"
-        case 0x05E3: return "Genesys Logic"
-        case 0x0B05: return "ASUS"
-        case 0x0BDA: return "Realtek"
-        case 0x12D1: return "Huawei"
-        case 0x1532: return "Razer"
-        case 0x17E9: return "DisplayLink"
-        case 0x17EF: return "Lenovo"
-        case 0x18D1: return "Google"
-        case 0x1FC9: return "NXP"
-        case 0x2109: return "VIA Labs"
-        case 0x2188: return "CalDigit"
-        case 0x2717: return "Xiaomi"
-        case 0x291A: return "Anker"
-        case 0x32AC: return "Framework"
-        case 0x413C: return "Dell"
-        default: return nil
-        }
     }
 }
 
@@ -328,12 +276,6 @@ public enum ChargerResolver {
             if let ioPort = matchIOPort(for: port.index, fed: fed, ioPorts: ioPorts, totalControllers: ports.count) {
                 c.portName = ioPort.displayName
                 c.plugOrientation = ioPort.plugOrientation
-                c.activeCable = ioPort.activeCable
-                c.opticalCable = ioPort.opticalCable
-                c.cableIdentity = ioPort.cableSOPPrime?.cableVDO
-                c.cableProductType = ioPort.cableSOPPrime?.productTypeDescription
-                c.cableVendorID = ioPort.cableSOPPrime?.vendorID
-                c.cableProductID = ioPort.cableSOPPrime?.productID
                 c.statusPortRole = ioPort.statusPortRole
                 c.statusDataRole = ioPort.statusDataRole
                 c.statusRegHex = ioPort.statusRegHex

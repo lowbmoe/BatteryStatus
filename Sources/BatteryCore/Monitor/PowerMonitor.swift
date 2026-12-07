@@ -37,6 +37,8 @@ public final class PowerMonitor {
     public private(set) var session: ChargeSession?
     public private(set) var healthRecords: [HealthRecord] = []
     public private(set) var healthLogError: String?
+    public private(set) var chargeEntries: [ChargeEntry] = []
+    public private(set) var chargeLogError: String?
     public private(set) var appleReportTime: Date?
     public private(set) var batteryRaw: [RawEntry] = []
     public private(set) var powerSourceRaw: [RawEntry] = []
@@ -56,10 +58,15 @@ public final class PowerMonitor {
 
     @ObservationIgnored private let sampler: LiveSampler
     @ObservationIgnored private let healthLog: HealthLog
+    @ObservationIgnored private let chargeLog: ChargeLog
     @ObservationIgnored private var loopTask: Task<Void, Never>?
     @ObservationIgnored private var observer: PowerSourceObserver?
     @ObservationIgnored private var workspaceObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var recentSamples: [LiveSample] = []
+    @ObservationIgnored private var localChargeEntries: [ChargeEntry] = []
+    @ObservationIgnored private var systemChargeEntries: [ChargeEntry] = []
+    @ObservationIgnored private var systemLogRunning = false
+    @ObservationIgnored private var lastChargeCompaction = Date()
     @ObservationIgnored private var battery: BatteryInfo?
     @ObservationIgnored private var powerSource: PowerSourceState?
     @ObservationIgnored private var iopsAdapter: AdapterDetails?
@@ -71,9 +78,12 @@ public final class PowerMonitor {
     @ObservationIgnored private var wasConnected: Bool?
     @ObservationIgnored private var lastSampleTime: Date?
 
-    public init(sampleInterval: Double = 1, healthLog: HealthLog = HealthLog(url: HealthLog.defaultURL)) {
+    public init(sampleInterval: Double = 1,
+                healthLog: HealthLog = HealthLog(url: HealthLog.defaultURL),
+                chargeLog: ChargeLog = ChargeLog(url: ChargeLog.defaultURL)) {
         self.sampleInterval = sampleInterval
         self.healthLog = healthLog
+        self.chargeLog = chargeLog
         sampler = LiveSampler()
         smcAvailable = sampler.isAvailable
         let empty = Snapshot(time: Date(), live: nil,
@@ -82,6 +92,9 @@ public final class PowerMonitor {
         snapshot = empty
         display = empty
         healthRecords = healthLog.load()
+        let loadedCharge = chargeLog.load()
+        localChargeEntries = (try? chargeLog.compact(loadedCharge)) ?? loadedCharge
+        chargeEntries = localChargeEntries
     }
 
     // MARK: - Lifecycle
@@ -92,18 +105,36 @@ public final class PowerMonitor {
         let center = NSWorkspace.shared.notificationCenter
         workspaceObservers = [
             center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.stopLoop() }
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let now = Date()
+                    self.refreshSlowSources()
+                    let snap = Snapshot.build(time: now, smcSample: self.sampler.sample(at: now),
+                                              battery: self.battery, powerSource: self.powerSource,
+                                              iopsAdapter: self.iopsAdapter, apple: self.apple,
+                                              ioPorts: self.ioPorts, portOptions: self.portOptions)
+                    self.recordChargeIfNeeded(from: snap, at: now, event: .sleep)
+                    self.stopLoop()
+                }
             },
             center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    let now = Date()
                     self.refreshSlowSources()
+                    let snap = Snapshot.build(time: now, smcSample: self.sampler.sample(at: now),
+                                              battery: self.battery, powerSource: self.powerSource,
+                                              iopsAdapter: self.iopsAdapter, apple: self.apple,
+                                              ioPorts: self.ioPorts, portOptions: self.portOptions)
+                    self.recordChargeIfNeeded(from: snap, at: now, event: .wake)
+                    self.refreshSystemChargeHistory()
                     self.startLoop()
                 }
             },
         ]
         refreshSlowSources()
         refreshAppleReport()
+        refreshSystemChargeHistory()
         startLoop()
     }
 
@@ -179,8 +210,10 @@ public final class PowerMonitor {
     }
 
     private func powerSourceChanged() {
+        let now = Date()
         refreshSlowSources()
-        rebuild(now: Date(), sample: sampler.sample(), appendHistory: false)
+        rebuild(now: now, sample: sampler.sample(at: now), appendHistory: false)
+        recordChargeIfNeeded(from: snapshot, at: now, event: .sample)
     }
 
     private func tick() {
@@ -229,6 +262,45 @@ public final class PowerMonitor {
         }
         history.append(HistoryPoint(time: now, systemW: raw.flow.systemW,
                                     adapterW: raw.flow.adapterW, batteryW: raw.flow.batteryW))
+        recordChargeIfNeeded(from: raw, at: now, event: .sample)
+    }
+
+    /// Backfills recent 26h sleep / DarkWake / charge checkpoints from macOS `powerd` ASL archives.
+    public func refreshSystemChargeHistory() {
+        guard !systemLogRunning else { return }
+        systemLogRunning = true
+        let since = Date().addingTimeInterval(-26 * 3600)
+        Task { [weak self] in
+            let fetched = await PowerManagementLogReader.fetchRecent(since: since)
+            guard let self else { return }
+            self.systemLogRunning = false
+            self.systemChargeEntries = fetched
+            self.chargeEntries = ChargeLog.merge(local: self.localChargeEntries, system: fetched)
+        }
+    }
+
+    private func recordChargeIfNeeded(from snap: Snapshot, at now: Date, event: ChargePointEvent) {
+        guard let pct = snap.displayPercent else { return }
+        let plugged = snap.charger.connected || snap.flow.state == .charging
+            || snap.flow.state == .acIdle || snap.flow.state == .batteryAssist
+        let chg = snap.flow.state == .charging || snap.battery?.isCharging == true
+        let truePct = snap.live?.stateOfChargePercent
+        let entry = ChargeEntry(time: now, percent: pct, truePercent: truePct,
+                                pluggedIn: plugged, charging: chg, event: event)
+        guard ChargeLog.shouldRecord(new: entry, last: localChargeEntries.last) else { return }
+        localChargeEntries.append(entry)
+        do {
+            if now.timeIntervalSince(lastChargeCompaction) >= 6 * 3600 {
+                localChargeEntries = try chargeLog.compact(localChargeEntries, now: now)
+                lastChargeCompaction = now
+            } else {
+                try chargeLog.append(entry)
+            }
+            chargeLogError = nil
+        } catch {
+            chargeLogError = error.localizedDescription
+        }
+        chargeEntries = ChargeLog.merge(local: localChargeEntries, system: systemChargeEntries)
     }
 
     private func recordHealth() {

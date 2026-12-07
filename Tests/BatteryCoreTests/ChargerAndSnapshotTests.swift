@@ -236,23 +236,12 @@ struct SnapshotTests {
                 "Data Status Reg": Data([0x83, 0x00, 0x00, 0x00, 0x00]),
             ],
             parentRID: 2,
-            ccProps: ["Active": true, "Vendor ID (SOP)": 10522, "Product ID (SOP)": 9029,
-                      "Vendor ID (SOP1)": 0x05AC, "Product ID (SOP1)": 0x7202],
+            ccProps: ["Active": true, "Vendor ID (SOP)": 10522, "Product ID (SOP)": 9029],
             sopProps: [
                 "Vendor ID": 10522,
                 "Product ID": 9029,
                 "Specification Revision": 3,
                 "Metadata": ["bcdDevice": 12, "VDOs": [vdo0, vdo1, vdo2, vdo3]],
-            ],
-            sopPrimeProps: [
-                "Product Type Description": "Passive Cable",
-                "Specification Revision": 3,
-                "Metadata": ["VDOs": [
-                    Data([0xAC, 0x05, 0x00, 0x18]), // UFP type 3 (Passive Cable), VID 0x05AC
-                    Data([0x00, 0x00, 0x00, 0x00]),
-                    Data([0x00, 0x00, 0x02, 0x72]),
-                    Data([0x43, 0x08, 0x00, 0x00]), // EPR bit 11 (0x800), 5A (0x40), USB4 Gen 3 (0x3)
-                ]],
             ]))
         #expect(port3.displayName == "USB-C #3")
         #expect(port3.orientationText == "CC2")
@@ -263,9 +252,6 @@ struct SnapshotTests {
         #expect(port3.dataStatusRegHex == "0x0000000083")
         #expect(port3.sop?.identityHeader?.productTypeName == "Power Brick")
         #expect(port3.sop?.bcdDevice == 12)
-        #expect(port3.cableSOPPrime?.vendorID == 0x05AC)
-        #expect(port3.cableSOPPrime?.productID == 0x7202)
-        #expect(port3.cableSOPPrime?.cableVDO?.summary == "Passive · 5A · EPR 240W · USB4 Gen 3")
 
         let magSafe = try #require(IOPortParser.parse(
             portProps: [
@@ -309,8 +295,6 @@ struct SnapshotTests {
                                         ioPorts: [port1, port2, port3, magSafe], portOptions: opts)
         #expect(c.portName == "USB-C #3")
         #expect(c.orientationText == "CC2")
-        #expect(c.cableSummary == "Passive · 5A · EPR 240W · USB4 Gen 3")
-        #expect(c.cableVendorName == "Apple")
         #expect(c.statusPortRole == "Sink")
         #expect(c.statusDataRole == "UFP")
         #expect(c.detectedSourceModesText == "USB-PD · Type-C Rp (3A) · BrickID (1.5A)")

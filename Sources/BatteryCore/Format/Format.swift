@@ -77,6 +77,10 @@ public enum Format {
         return m == 0 ? "\(h) hr" : "\(h) hr \(m) min"
     }
 
+    public static func duration(seconds: TimeInterval) -> String {
+        duration(minutes: Int((max(seconds, 0) / 60).rounded()))
+    }
+
     public static func hex(_ value: Int?, digits: Int = 8) -> String {
         guard let value else { return dash }
         return String(format: "0x%0\(digits)X", UInt32(truncatingIfNeeded: value))
