@@ -192,6 +192,13 @@ public final class PowerMonitor {
         recordHealth()
     }
 
+    /// Re-reads registry & IOPort state and immediately updates `snapshot` / `display`.
+    public func refreshPortsNow() {
+        let now = Date()
+        refreshSlowSources()
+        rebuild(now: now, sample: sampler.sample(at: now) ?? snapshot.live, appendHistory: false)
+    }
+
     /// Runs system_profiler in the background (Apple's maximum capacity, charger fields).
     public func refreshAppleReport() {
         guard !profilerRunning else { return }

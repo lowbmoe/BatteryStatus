@@ -53,8 +53,9 @@ enum Report {
         }
 
         lines.append(contentsOf: chargerLines(s.charger, live: live))
+        lines.append(contentsOf: powerOutLines(s.powerOut))
 
-        let width = 8
+        let width = 9
         return lines.map { label, value in
             let pad = String(repeating: " ", count: max(0, width - label.count))
             return "\(label)\(pad)  \(value)"
@@ -128,7 +129,69 @@ enum Report {
         if let modes = c.detectedSourceModesText { fourthParts.append("Sources \(modes)") }
         if !fourthParts.isEmpty { lines.append(("", fourthParts.joined(separator: " · "))) }
 
+        if let cable = c.cableSummary {
+            var cableLine = "Cable \(cable)"
+            if let cvid = c.cableVendorID {
+                cableLine += " · VID \(Format.hex16(cvid))"
+                if let cvn = c.cableVendorName { cableLine += " (\(cvn))" }
+                if let cpid = c.cableProductID { cableLine += " PID \(Format.hex16(cpid))" }
+            }
+            lines.append(("", cableLine))
+        }
         if let p = c.profilesText { lines.append(("", "Profiles \(p)")) }
+        return lines
+    }
+
+    static func powerOutLines(_ ports: [PowerOutPortInfo]) -> [(String, String)] {
+        guard !ports.isEmpty else { return [] }
+        var lines: [(String, String)] = []
+        for (idx, p) in ports.enumerated() {
+            let label = idx == 0 ? "Power Out" : ""
+            var firstParts: [String] = []
+            var portTag = p.portName
+            if let cc = p.orientationText { portTag += " (\(cc))" }
+            firstParts.append(portTag)
+            firstParts.append(p.titleText)
+            if let w = p.livePowerW {
+                var liveStr = Format.watts(w)
+                if let v = p.liveVoltageV, let a = p.liveCurrentA {
+                    liveStr += " (\(Format.volts(v)) × \(Format.amps(a)))"
+                }
+                firstParts.append(liveStr)
+            }
+            if let neg = p.negotiatedContractText {
+                firstParts.append("Negotiated \(neg)")
+            }
+            lines.append((label, firstParts.joined(separator: " · ")))
+
+            var secondParts: [String] = []
+            if let role = p.roleSummary { secondParts.append(role) }
+            if let rev = Format.pdRevision(p.pdSpecRevision) { secondParts.append("PD \(rev)") }
+            if let vid = p.vendorID {
+                var id = "VID \(Format.hex16(vid))"
+                if let vn = p.vendorName { id += " (\(vn))" }
+                if let pid = p.productID { id += " PID \(Format.hex16(pid))" }
+                secondParts.append(id)
+            }
+            if let spd = p.usbSpeed { secondParts.append(spd) }
+            if let vconnMA = p.vconnCurrentMA, vconnMA > 0 {
+                secondParts.append("VCONN \(vconnMA) mA")
+            }
+            if !secondParts.isEmpty { lines.append(("", secondParts.joined(separator: " · "))) }
+
+            if let cable = p.cableSummary {
+                var cableStr = "Cable \(cable)"
+                if let cvid = p.cableVendorID {
+                    cableStr += " · VID \(Format.hex16(cvid))"
+                    if let cvn = p.cableVendorName { cableStr += " (\(cvn))" }
+                    if let cpid = p.cableProductID { cableStr += " PID \(Format.hex16(cpid))" }
+                }
+                if p.hasSOPDoublePrime { cableStr += " · SOP''" }
+                lines.append(("", cableStr))
+            } else if p.vconnActive == true {
+                lines.append(("", "Cable No eMarker detected (standard 3A / USB 2.0 cable)"))
+            }
+        }
         return lines
     }
 

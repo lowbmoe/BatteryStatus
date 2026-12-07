@@ -136,6 +136,61 @@ struct USBPDTests {
         #expect(id.connectorTypeName == "USB-C Receptacle")
     }
 
+    @Test func decodeCableVDOPassiveActiveEPRAndPD2() throws {
+        // Passive Cable (UFP type 3) · 5A (bits 6:5 = 10b) · 50V (bits 10:9 = 11b) · EPR bit 17 ·
+        // USB4 Gen 3 (011b) · ~1 m (latency 0001b) · USB-C (10b) · HW 1 / FW 2
+        let passiveHeader: UInt32 = (3 << 27) | (3 << 21) | 0x05AC
+        let epr240VDO: UInt32 = (1 << 28) | (2 << 24) | (2 << 18) | (1 << 17) | (1 << 13) | (3 << 9) | (2 << 5) | 3
+        let epr240 = try #require(USBPD.decodeCableVDO(idHeader: passiveHeader, cableVDO: epr240VDO, specRevision: 3))
+        #expect(!epr240.isActive)
+        #expect(epr240.maxCurrentA == 5)
+        #expect(epr240.maxVoltageV == 50)
+        #expect(epr240.eprCapable)
+        #expect(epr240.maxPowerW == 240)
+        #expect(epr240.usbSpeed == "USB4 Gen 3 (40 Gbps)")
+        #expect(epr240.latencyText == "~1 m")
+        #expect(epr240.connectorType == "USB-C")
+        #expect(epr240.hwVersion == 1 && epr240.fwVersion == 2)
+        #expect(epr240.summary == "Passive · 5A · 50V (240W EPR) · USB4 Gen 3 (40 Gbps) · ~1 m")
+
+        // Passive 100W 20V 5A USB 3.2 Gen 2 (~2 m)
+        let spr100VDO: UInt32 = (2 << 18) | (2 << 13) | (0 << 9) | (2 << 5) | 2
+        let spr100 = try #require(USBPD.decodeCableVDO(idHeader: passiveHeader, cableVDO: spr100VDO, specRevision: 3))
+        #expect(!spr100.eprCapable)
+        #expect(spr100.maxVoltageV == 20)
+        #expect(spr100.maxPowerW == 100)
+        #expect(spr100.latencyText == "~2 m")
+
+        // PD 2.0 Passive Cable: bits [10:9] were SSTX directionality and must NOT decode as 50V EPR
+        let pd2VDO: UInt32 = (2 << 18) | (1 << 13) | (3 << 9) | (2 << 5) | 1
+        let pd2 = try #require(USBPD.decodeCableVDO(idHeader: passiveHeader, cableVDO: pd2VDO, specRevision: 2))
+        #expect(!pd2.eprCapable)
+        #expect(pd2.maxVoltageV == 20)
+        #expect(pd2.maxPowerW == 100)
+        #expect(pd2.usbSpeed == "USB 3.1 Gen 1 (5 Gbps)")
+
+        // Active Cable (UFP type 4) with VBUS Through Cable = 1, SOP'' = 1, 5A, 50V, USB4 Gen 4
+        let activeHeader: UInt32 = (4 << 27) | (3 << 21) | 0x2B89
+        let active240VDO: UInt32 = (2 << 18) | (2 << 13) | (3 << 9) | (2 << 5) | (1 << 4) | (1 << 3) | 4
+        let active240 = try #require(USBPD.decodeCableVDO(idHeader: activeHeader, cableVDO: active240VDO, specRevision: 3))
+        #expect(active240.isActive)
+        #expect(active240.vbusThroughCable)
+        #expect(active240.sopDoublePrimePresent)
+        #expect(active240.maxPowerW == 240)
+        #expect(active240.usbSpeed == "USB4 Gen 4 (80 Gbps)")
+
+        // Active Optical Cable (VBUS Through Cable = 0, latency 8 = ~100 m)
+        let opticalVDO: UInt32 = (2 << 18) | (8 << 13) | (3 << 9) | (2 << 5) | (0 << 4) | 3
+        let optical = try #require(USBPD.decodeCableVDO(idHeader: activeHeader, cableVDO: opticalVDO, specRevision: 3))
+        #expect(!optical.vbusThroughCable)
+        #expect(optical.maxCurrentA == nil)
+        #expect(optical.maxPowerW == nil)
+        #expect(optical.latencyText == "~100 m")
+
+        // Non-cable ID Header (e.g. Power Brick) returns nil
+        #expect(USBPD.decodeCableVDO(idHeader: 0x01C0_291A, cableVDO: epr240VDO) == nil)
+    }
+
     @Test func usbVendorLookupCoversCuratedAndFullUSBIFDatabase() {
         #expect(USBVendor.databaseCount > 13_000)
 

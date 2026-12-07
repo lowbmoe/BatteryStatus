@@ -278,6 +278,95 @@ public struct ChargerControllerInfo: Sendable, Codable, Equatable {
     }
 }
 
+/// One active outgoing USB-C power port from `AppleSmartBattery.PowerOutDetails` (Mac acting as Source).
+public struct PowerOutEntry: Sendable, Codable, Equatable {
+    /// 1-based physical port index published by macOS (e.g. `3` → `Port-USB-C@3`).
+    public var portIndex: Int
+    public var portType: Int?
+    public var powerState: Int?
+    /// Negotiated / configured outgoing VBUS voltage, mV (`ConfiguredVoltage`).
+    public var configuredVoltageMV: Int?
+    /// Negotiated / configured outgoing VBUS current limit, mA (`ConfiguredCurrent`).
+    public var configuredCurrentMA: Int?
+    /// Negotiated USB-PD / Type-C outgoing power budget, mW (`PDPowermW`).
+    public var pdPowerMW: Int?
+    /// Live measured outgoing VBUS voltage, mV (`AdapterVoltage`).
+    public var liveVoltageMV: Int?
+    /// Live measured outgoing VBUS current, mA (`Current`).
+    public var liveCurrentMA: Int?
+    /// Live instantaneous outgoing power, mW (`Watts` in `PowerOutDetails`).
+    public var livePowerMW: Int?
+    /// Filtered outgoing power, mW (`FilteredPower`).
+    public var filteredPowerMW: Int?
+    /// USB wake power pool allocation, mW (`USBWakePoolPowermW`).
+    public var usbWakePoolPowerMW: Int?
+    /// USB sleep power pool allocation, mW (`USBSleepPoolPowermW`).
+    public var usbSleepPoolPowerMW: Int?
+    /// Live VCONN current supplying cable eMarker / active cable, mA (`VConnCurrent`).
+    public var vconnCurrentMA: Int?
+    /// VCONN current limit, mA (`VConnMaxCurrent`).
+    public var vconnMaxCurrentMA: Int?
+    /// Live VCONN power, mW (`VConnPower`).
+    public var vconnPowerMW: Int?
+
+    public init(portIndex: Int, portType: Int? = nil, powerState: Int? = nil,
+                configuredVoltageMV: Int? = nil, configuredCurrentMA: Int? = nil, pdPowerMW: Int? = nil,
+                liveVoltageMV: Int? = nil, liveCurrentMA: Int? = nil,
+                livePowerMW: Int? = nil, filteredPowerMW: Int? = nil,
+                usbWakePoolPowerMW: Int? = nil, usbSleepPoolPowerMW: Int? = nil,
+                vconnCurrentMA: Int? = nil, vconnMaxCurrentMA: Int? = nil, vconnPowerMW: Int? = nil) {
+        self.portIndex = portIndex
+        self.portType = portType
+        self.powerState = powerState
+        self.configuredVoltageMV = configuredVoltageMV
+        self.configuredCurrentMA = configuredCurrentMA
+        self.pdPowerMW = pdPowerMW
+        self.liveVoltageMV = liveVoltageMV
+        self.liveCurrentMA = liveCurrentMA
+        self.livePowerMW = livePowerMW
+        self.filteredPowerMW = filteredPowerMW
+        self.usbWakePoolPowerMW = usbWakePoolPowerMW
+        self.usbSleepPoolPowerMW = usbSleepPoolPowerMW
+        self.vconnCurrentMA = vconnCurrentMA
+        self.vconnMaxCurrentMA = vconnMaxCurrentMA
+        self.vconnPowerMW = vconnPowerMW
+    }
+
+    public var liveVoltageV: Double? { liveVoltageMV.map { Double($0) / 1000 } }
+    public var liveCurrentA: Double? { liveCurrentMA.map { Double($0) / 1000 } }
+    public var livePowerW: Double? { livePowerMW.map { Double($0) / 1000 } }
+    public var filteredPowerW: Double? { filteredPowerMW.map { Double($0) / 1000 } }
+    public var configuredVoltageV: Double? { configuredVoltageMV.map { Double($0) / 1000 } }
+    public var configuredCurrentA: Double? { configuredCurrentMA.map { Double($0) / 1000 } }
+    public var negotiatedPowerW: Double? {
+        if let pd = pdPowerMW, pd > 0 { return Double(pd) / 1000 }
+        if let v = configuredVoltageMV, let i = configuredCurrentMA, v > 0, i > 0 {
+            return Double(v * i) / 1_000_000
+        }
+        return nil
+    }
+
+    public static func parse(_ dict: [String: Any]?) -> PowerOutEntry? {
+        guard let dict, let portIndex = PV.int(dict["PortIndex"]) else { return nil }
+        return PowerOutEntry(
+            portIndex: portIndex,
+            portType: PV.int(dict["PortType"]),
+            powerState: PV.int(dict["PowerState"]),
+            configuredVoltageMV: PV.int(dict["ConfiguredVoltage"]).flatMap { $0 > 0 ? $0 : nil },
+            configuredCurrentMA: PV.int(dict["ConfiguredCurrent"]).flatMap { $0 > 0 ? $0 : nil },
+            pdPowerMW: PV.int(dict["PDPowermW"]).flatMap { $0 > 0 ? $0 : nil },
+            liveVoltageMV: PV.int(dict["AdapterVoltage"]).flatMap { $0 > 0 ? $0 : nil },
+            liveCurrentMA: PV.int(dict["Current"]).flatMap { $0 >= 0 ? $0 : nil },
+            livePowerMW: PV.int(dict["Watts"]).flatMap { $0 >= 0 ? $0 : nil },
+            filteredPowerMW: PV.int(dict["FilteredPower"]).flatMap { $0 >= 0 ? $0 : nil },
+            usbWakePoolPowerMW: PV.int(dict["USBWakePoolPowermW"]),
+            usbSleepPoolPowerMW: PV.int(dict["USBSleepPoolPowermW"]),
+            vconnCurrentMA: PV.int(dict["VConnCurrent"]),
+            vconnMaxCurrentMA: PV.int(dict["VConnMaxCurrent"]).flatMap { $0 > 0 ? $0 : nil },
+            vconnPowerMW: PV.int(dict["VConnPower"]))
+    }
+}
+
 /// Battery state parsed from the `AppleSmartBattery` IORegistry entry.
 public struct BatteryInfo: Sendable, Codable, Equatable {
     public var isInstalled: Bool = true
@@ -313,6 +402,8 @@ public struct BatteryInfo: Sendable, Codable, Equatable {
     public var allAdapters: [AdapterDetails] = []
     public var ports: [PortControllerEntry] = []
     public var fed: [FedEntry] = []
+    /// Active outgoing USB-C power ports (`PowerOutDetails` in `AppleSmartBattery`, when Mac acts as Source).
+    public var powerOut: [PowerOutEntry] = []
 
     public init() {}
 
@@ -450,6 +541,7 @@ public enum BatteryRegistryParser {
                             partnerRemainingMAh: hasPartnerBattery ? rem : nil,
                             partnerDesignMAh: hasPartnerBattery ? des : nil)
         }
+        b.powerOut = (PV.array(top["PowerOutDetails"]) ?? []).compactMap { PowerOutEntry.parse(PV.dict($0)) }
         return b
     }
 

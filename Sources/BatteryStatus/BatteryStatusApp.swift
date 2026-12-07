@@ -15,20 +15,44 @@ final class AppRouter {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var reopenObserver: NSObjectProtocol?
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         // Menu-bar-only app, also when launched without the bundle's Info.plist (swift run).
         NSApp.setActivationPolicy(.accessory)
+        reopenObserver = DistributedNotificationCenter.default().addObserver(
+            forName: .batteryStatusReopen, object: nil, queue: .main
+        ) { _ in
+            NotificationCenter.default.post(name: .openDetailsWindow, object: nil)
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        NotificationCenter.default.post(name: .openDetailsWindow, object: nil)
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let reopenObserver {
+            DistributedNotificationCenter.default().removeObserver(reopenObserver)
+        }
+        BatteryStatusApp.instanceLock?.release()
+        BatteryStatusApp.instanceLock = nil
     }
 }
 
 @main
 struct BatteryStatusApp: App {
+    /// Held for the lifetime of the primary process so the kernel keeps `instance.lock`.
+    static var instanceLock: SingleInstanceLock?
+
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var monitor: PowerMonitor
     @State private var router = AppRouter()
 
     init() {
         Self.detachFromTerminalIfBundled()
+        Self.enforceSingleInstance()
         Self.migrateLegacySettings()
         let saved = UserDefaults.standard.double(forKey: SettingsKey.sampleInterval)
         let monitor = PowerMonitor(sampleInterval: [1, 2, 5].contains(saved) ? saved : 1)
@@ -38,6 +62,47 @@ struct BatteryStatusApp: App {
         SnapshotRenderer.scheduleIfRequested(monitor: monitor)
         StateTracer.startIfRequested(monitor: monitor)
         #endif
+    }
+
+    /// Ensures only one live BatteryStatus menu-bar instance runs at a time, even when launched
+    /// from multiple app paths (Downloads, DMG, build/, ~/Applications, /Applications), `open -n`,
+    /// or `swift run`. Activates the existing instance and exits cleanly before creating UI.
+    private static func enforceSingleInstance() {
+        let args = Set(CommandLine.arguments.dropFirst())
+        guard args.isDisjoint(with: ["--render-snapshots", "--trace-state"]) else { return }
+
+        let myPID = getpid()
+        func existingBundlePeer() -> NSRunningApplication? {
+            let bundleID = (Bundle.main.bundleIdentifier?.isEmpty == false)
+                ? Bundle.main.bundleIdentifier!
+                : "local.batterystatus.app"
+            return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .first { $0.processIdentifier != myPID && !$0.isTerminated }
+        }
+
+        func handOffAndExit(existingPID: pid_t?) -> Never {
+            DistributedNotificationCenter.default().postNotificationName(
+                .batteryStatusReopen, object: nil, userInfo: nil, deliverImmediately: true)
+            let peer = existingPID.flatMap { NSRunningApplication(processIdentifier: $0) } ?? existingBundlePeer()
+            peer?.activate(options: [.activateAllWindows])
+            Darwin.exit(0)
+        }
+
+        switch SingleInstanceLock.tryAcquire() {
+        case let .acquired(lock):
+            // Also catch an already-running older build that predates `instance.lock`.
+            if let peer = existingBundlePeer() {
+                lock.release()
+                handOffAndExit(existingPID: peer.processIdentifier)
+            }
+            Self.instanceLock = lock
+        case let .alreadyRunning(holderPID):
+            handOffAndExit(existingPID: holderPID)
+        case .unavailable:
+            if let peer = existingBundlePeer() {
+                handOffAndExit(existingPID: peer.processIdentifier)
+            }
+        }
     }
 
     /// If the bundled executable (`BatteryStatus.app/Contents/MacOS/BatteryStatus`) was launched
@@ -75,7 +140,7 @@ struct BatteryStatusApp: App {
             PanelView(monitor: monitor)
                 .environment(\.locale, AppLocale.display)
         } label: {
-            MenuBarLabel(monitor: monitor)
+            MenuBarLabelHost(monitor: monitor)
         }
         .menuBarExtraStyle(.window)
 
@@ -94,6 +159,21 @@ struct BatteryStatusApp: App {
     }
 }
 
+/// Always-mounted wrapper inside `MenuBarExtra`'s label so reopen signals from a second
+/// launch attempt can open or focus the existing Details window.
+private struct MenuBarLabelHost: View {
+    let monitor: PowerMonitor
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        MenuBarLabel(monitor: monitor)
+            .onReceive(NotificationCenter.default.publisher(for: .openDetailsWindow)) { _ in
+                NSApp.activate()
+                openWindow(id: WindowID.details)
+            }
+    }
+}
+
 /// English UI locale regardless of the system region.
 enum AppLocale {
     static let display = Locale(identifier: "en_US")
@@ -101,4 +181,9 @@ enum AppLocale {
 
 enum WindowID {
     static let details = "details"
+}
+
+extension Notification.Name {
+    static let batteryStatusReopen = Notification.Name("local.batterystatus.app.reopen")
+    static let openDetailsWindow = Notification.Name("local.batterystatus.app.openDetails")
 }

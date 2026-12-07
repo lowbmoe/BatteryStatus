@@ -22,7 +22,7 @@ public enum BatteryRegistryReader {
     }
 }
 
-/// Reads physical USB-C / MagSafe `IOPort` nodes and their USB-PD `CC` / `SOP` children from the IORegistry.
+/// Reads physical USB-C / MagSafe `IOPort` nodes and their USB-PD `CC` / `SOP` / `SOP'` / `SOP''` / USB children from the IORegistry.
 public enum IOPortReader {
     public static func read() -> (ports: [PhysicalPortInfo], raw: [RawEntry]) {
         var iterator: io_iterator_t = 0
@@ -50,12 +50,20 @@ public enum IOPortReader {
             var powerInProps: [String: Any]?
             var ccProps: [String: Any]?
             var sopProps: [String: Any]?
+            var sopPrimeProps: [String: Any]?
+            var sopDoublePrimeProps: [String: Any]?
+            var usb2Props: [String: Any]?
+            var usb3Props: [String: Any]?
 
             for child in children(of: service) {
                 defer { IOObjectRelease(child) }
                 let cls = className(of: child)
                 if cls == "IOPortFeaturePowerIn" {
                     powerInProps = properties(of: child)
+                } else if cls == "IOPortTransportStateUSB3" {
+                    if let p = properties(of: child), PV.bool(p["Active"]) == true { usb3Props = p }
+                } else if cls == "IOPortTransportStateUSB2" {
+                    if let p = properties(of: child), PV.bool(p["Active"]) == true { usb2Props = p }
                 } else if cls == "IOPortTransportStateCC" {
                     ccProps = properties(of: child)
                     for grand in children(of: child) {
@@ -63,7 +71,11 @@ public enum IOPortReader {
                         let gCls = className(of: grand)
                         guard let gProps = properties(of: grand) else { continue }
                         let addr = PV.string(gProps["AddressDescription"]) ?? PV.string(gProps["Address Description"]) ?? ""
-                        if gCls == "IOPortTransportComponentCCUSBPDSOP" || addr == "SOP" {
+                        if gCls == "IOPortTransportComponentCCUSBPDSOPpp" || addr == "SOP''" || addr == "SOPpp" || gCls.contains("SOPDoublePrime") {
+                            sopDoublePrimeProps = gProps
+                        } else if gCls == "IOPortTransportComponentCCUSBPDSOPp" || addr == "SOP'" || addr == "SOPp" || gCls.contains("SOPPrime") {
+                            sopPrimeProps = gProps
+                        } else if gCls == "IOPortTransportComponentCCUSBPDSOP" || addr == "SOP" {
                             sopProps = gProps
                         }
                     }
@@ -72,7 +84,10 @@ public enum IOPortReader {
 
             guard let parsed = IOPortParser.parse(portProps: portProps, parentRID: parentRID,
                                                   powerInProps: powerInProps, ccProps: ccProps,
-                                                  sopProps: sopProps) else {
+                                                  sopProps: sopProps,
+                                                  sopPrimeProps: sopPrimeProps,
+                                                  sopDoublePrimeProps: sopDoublePrimeProps,
+                                                  usbProps: usb3Props ?? usb2Props) else {
                 continue
             }
             ports.append(parsed)
@@ -98,6 +113,33 @@ public enum IOPortReader {
                     let words = sop.vdos.map { String(format: "0x%08X", $0) }.joined(separator: ", ")
                     raw.append(RawEntry(key: "\(prefix).SOP.VDOs", value: "[\(words)]"))
                 }
+            }
+            if let sopP = parsed.cableSOPPrime {
+                if let v = sopP.vendorID { raw.append(RawEntry(key: "\(prefix).SOPp.VendorID", value: Format.hex16(v))) }
+                if let p = sopP.productID { raw.append(RawEntry(key: "\(prefix).SOPp.ProductID", value: Format.hex16(p))) }
+                if let b = sopP.bcdDevice { raw.append(RawEntry(key: "\(prefix).SOPp.bcdDevice", value: Format.hex16(b))) }
+                if let r = sopP.specRevision { raw.append(RawEntry(key: "\(prefix).SOPp.SpecRevision", value: "\(r)")) }
+                if let pt = sopP.productTypeDescription { raw.append(RawEntry(key: "\(prefix).SOPp.ProductType", value: pt)) }
+                if let cable = sopP.cableVDO {
+                    raw.append(RawEntry(key: "\(prefix).SOPp.Cable", value: cable.summary))
+                }
+                if !sopP.vdos.isEmpty {
+                    let words = sopP.vdos.map { String(format: "0x%08X", $0) }.joined(separator: ", ")
+                    raw.append(RawEntry(key: "\(prefix).SOPp.VDOs", value: "[\(words)]"))
+                }
+            }
+            if let sopPP = parsed.cableSOPDoublePrime {
+                if let v = sopPP.vendorID { raw.append(RawEntry(key: "\(prefix).SOPpp.VendorID", value: Format.hex16(v))) }
+                if let p = sopPP.productID { raw.append(RawEntry(key: "\(prefix).SOPpp.ProductID", value: Format.hex16(p))) }
+                if !sopPP.vdos.isEmpty {
+                    let words = sopPP.vdos.map { String(format: "0x%08X", $0) }.joined(separator: ", ")
+                    raw.append(RawEntry(key: "\(prefix).SOPpp.VDOs", value: "[\(words)]"))
+                }
+            }
+            if let usb = parsed.usbDevice {
+                if let name = usb.productName { raw.append(RawEntry(key: "\(prefix).USB.Product", value: name)) }
+                if let mfg = usb.manufacturer { raw.append(RawEntry(key: "\(prefix).USB.Manufacturer", value: mfg)) }
+                if let spd = usb.speedSummary { raw.append(RawEntry(key: "\(prefix).USB.Speed", value: spd)) }
             }
         }
 

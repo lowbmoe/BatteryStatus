@@ -181,9 +181,30 @@ private struct Scenario {
                                                       pmuConfigurationMA: 4460, pmuConfiguredMA: 4480,
                                                       timeThermallyLimitedSec: 0)
         big.telemetryEfficiencyLossW = 2.4
+        let sampleCableVDO = PDCableVDO(isActive: false, maxCurrentA: 5, maxVoltageV: 50,
+                                        eprCapable: true, usbSpeed: "USB4 Gen 3 (40 Gbps)",
+                                        latencyText: "~1 m", vbusThroughCable: true,
+                                        connectorType: "USB-C")
+        let samplePowerOut = [
+            PowerOutPortInfo(
+                controllerIndex: 1, portNumber: 2, portName: "USB-C #2",
+                orientationText: "CC1", portRole: "Source", dataRole: "DFP", vconnActive: true,
+                deviceName: "Pixel 11 Pro", manufacturer: "Google",
+                vendorID: 0x18D1, productID: 0x4EE1, pdSpecRevision: 2,
+                dualRolePower: true, usbSpeed: "USB 3.2 · 10 Gbps",
+                configuredVoltageMV: 5000, configuredCurrentMA: 3000, pdPowerMW: 15_000,
+                liveVoltageMV: 5180, liveCurrentMA: 1990, livePowerMW: 10_308, filteredPowerMW: 10_290,
+                usbWakePoolPowerMW: 2500, vconnCurrentMA: 12, vconnMaxCurrentMA: 330, vconnPowerMW: 60,
+                cableVDO: sampleCableVDO, cableVendorID: 0x05AC, cableProductID: 0x7204,
+                cableSpecRevision: 2)
+        ]
         big.allPorts = [
             PortSummary(controllerIndex: 0, name: "USB-C #1", isActivePower: false, isConnected: false, connectionCount: 51),
-            PortSummary(controllerIndex: 1, name: "USB-C #2", isActivePower: false, isConnected: false, connectionCount: 12),
+            PortSummary(controllerIndex: 1, name: "USB-C #2", isActivePower: false, isConnected: true,
+                        isPowerOut: true, powerOutLiveMW: 10_308, powerOutConfiguredMW: 15_000,
+                        portRole: "Source", orientationText: "CC1", deviceName: "Pixel 11 Pro",
+                        vendorID: 0x18D1, productID: 0x4EE1, cableCompactSummary: sampleCableVDO.badgeSummary,
+                        connectionCount: 12),
             PortSummary(controllerIndex: 2, name: "USB-C #3", isActivePower: true, isConnected: true,
                         maxPowerMW: 96_000, orientationText: "CC2", vendorID: 0x05AC, productID: 0x1403, connectionCount: 58),
             PortSummary(controllerIndex: 3, name: "MagSafe 3", isActivePower: false, isConnected: false, connectionCount: 0),
@@ -206,7 +227,7 @@ private struct Scenario {
 
         return [
             make("charging", live, big, systemW: 18.4, adapterW: 61.3, batteryW: 41.2,
-                 percent: 72, charging: true, full: false, toFull: 38, toEmpty: nil),
+                 percent: 72, charging: true, full: false, toFull: 38, toEmpty: nil, powerOut: samplePowerOut),
             make("full", live, big, systemW: 9.8, adapterW: 10.6, batteryW: 0,
                  percent: 100, charging: false, full: true, toFull: nil, toEmpty: nil),
             make("assist", live, small, systemW: 52.0, adapterW: 29.1, batteryW: -23.4,
@@ -216,7 +237,8 @@ private struct Scenario {
 
     private static func make(_ name: String, _ live: Snapshot, _ charger: ChargerInfo,
                              systemW: Double, adapterW: Double, batteryW: Double, percent: Int,
-                             charging: Bool, full: Bool, toFull: Int?, toEmpty: Int?) -> Scenario {
+                             charging: Bool, full: Bool, toFull: Int?, toEmpty: Int?,
+                             powerOut: [PowerOutPortInfo] = []) -> Scenario {
         let now = live.time
         var sample = live.live ?? LiveSample(time: now, isLive: true)
         let batteryV = sample.batteryV ?? 12.4
@@ -241,6 +263,8 @@ private struct Scenario {
         snapshot.live = sample
         snapshot.flow = PowerFlow.derive(systemW: systemW, adapterW: adapterW, batteryW: batteryW, connected: true)
         snapshot.charger = charger
+        snapshot.powerOut = powerOut
+        snapshot.ports = charger.allPorts
         if var b = snapshot.battery {
             b.externalConnected = true
             b.isCharging = charging

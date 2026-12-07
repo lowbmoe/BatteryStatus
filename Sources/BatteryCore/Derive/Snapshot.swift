@@ -8,17 +8,31 @@ public struct Snapshot: Sendable, Codable, Equatable {
     public var battery: BatteryInfo?
     public var powerSource: PowerSourceState?
     public var charger: ChargerInfo
+    /// Ports where the Mac is acting as Power Source (outgoing power) or reading a connected cable eMarker (`SOP'`).
+    public var powerOut: [PowerOutPortInfo] = []
+    /// Full overview of every physical USB-C / MagSafe port (available even when no charger is connected).
+    public var ports: [PortSummary] = []
     public var apple: AppleReport?
 
     public init(time: Date, live: LiveSample?, flow: PowerFlow, battery: BatteryInfo?,
-                powerSource: PowerSourceState?, charger: ChargerInfo, apple: AppleReport?) {
+                powerSource: PowerSourceState?, charger: ChargerInfo, apple: AppleReport?,
+                powerOut: [PowerOutPortInfo] = [], ports: [PortSummary] = []) {
         self.time = time
         self.live = live
         self.flow = flow
         self.battery = battery
         self.powerSource = powerSource
         self.charger = charger
+        self.powerOut = powerOut
+        self.ports = ports
         self.apple = apple
+    }
+
+    /// Total live outgoing power across all ports currently sourcing power (W), when non-zero.
+    public var totalPowerOutW: Double? {
+        let watts = powerOut.compactMap(\.livePowerW)
+        guard !watts.isEmpty else { return nil }
+        return watts.reduce(0, +)
     }
 
     /// Whether external power is connected, from the most authoritative source available.
@@ -46,8 +60,16 @@ public struct Snapshot: Sendable, Codable, Equatable {
         let charger = ChargerResolver.resolve(connected: connected ?? false, iops: iopsAdapter,
                                               battery: battery, apple: apple, ioPorts: ioPorts,
                                               portOptions: portOptions)
+        let activeInIdx = charger.connected ? charger.portIndex : nil
+        let powerOut = ChargerResolver.resolvePowerOutPorts(battery: battery, ioPorts: ioPorts,
+                                                            activePowerInPortIndex: activeInIdx)
+        let ports = charger.allPorts.isEmpty
+            ? ChargerResolver.resolvePortSummaries(battery: battery, ioPorts: ioPorts,
+                                                   activePowerInPortIndex: activeInIdx)
+            : charger.allPorts
         return Snapshot(time: time, live: live, flow: flow, battery: battery,
-                        powerSource: powerSource, charger: charger, apple: apple)
+                        powerSource: powerSource, charger: charger, apple: apple,
+                        powerOut: powerOut, ports: ports)
     }
 
     /// Minutes to empty / full as macOS estimates them.

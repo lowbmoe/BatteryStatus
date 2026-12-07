@@ -156,6 +156,126 @@ public struct PDIdentityHeader: Sendable, Equatable, Codable {
     }
 }
 
+/// Decoded USB-PD Cable eMarker VDO (Passive Cable VDO Table 6-42 / Active Cable VDO 1 Table 6-43).
+public struct PDCableVDO: Sendable, Equatable, Codable {
+    public var isActive: Bool
+    public var maxCurrentA: Int?
+    /// Maximum VBUS voltage handling rating (20, 30, 40, or 50 V).
+    public var maxVoltageV: Int?
+    public var eprCapable: Bool
+    public var usbSpeed: String?
+    /// Approximate cable length decoded from Cable Latency bits [16:13] (e.g. `"~1 m"`, `"~2 m"`).
+    public var latencyText: String?
+    /// `true` for Passive cables; bit 4 (`VBUS Through Cable`) for Active cables.
+    public var vbusThroughCable: Bool
+    /// Bit 3 on Active Cable VDO 1 (`SOP''` controller present at far end).
+    public var sopDoublePrimePresent: Bool
+    /// Plug connector type from bits [19:18] (`"USB-C"` or `"Captive"`).
+    public var connectorType: String?
+    public var hwVersion: Int
+    public var fwVersion: Int
+
+    public init(isActive: Bool, maxCurrentA: Int?, maxVoltageV: Int?, eprCapable: Bool,
+                usbSpeed: String?, latencyText: String? = nil, vbusThroughCable: Bool = true,
+                sopDoublePrimePresent: Bool = false, connectorType: String? = nil,
+                hwVersion: Int = 0, fwVersion: Int = 0) {
+        self.isActive = isActive
+        self.maxCurrentA = maxCurrentA
+        self.maxVoltageV = maxVoltageV
+        self.eprCapable = eprCapable
+        self.usbSpeed = usbSpeed
+        self.latencyText = latencyText
+        self.vbusThroughCable = vbusThroughCable
+        self.sopDoublePrimePresent = sopDoublePrimePresent
+        self.connectorType = connectorType
+        self.hwVersion = hwVersion
+        self.fwVersion = fwVersion
+    }
+
+    /// Maximum nominal USB-PD power the cable is rated to carry, in watts.
+    /// Uses USB-PD 3.1 nominal voltages (20 V → 20×I, 30 V → 28×I, 40 V → 36×I, 50 V → 48×I).
+    public var maxPowerW: Int? {
+        guard vbusThroughCable, let a = maxCurrentA else { return nil }
+        if eprCapable && (maxVoltageV == nil || maxVoltageV == 50) { return 48 * a }
+        guard let v = maxVoltageV else { return nil }
+        let nominalV: Int = switch v {
+        case 30: 28
+        case 40: 36
+        case 50: 48
+        default: v
+        }
+        return nominalV * a
+    }
+
+    /// Short badge for tight single-line layouts (menu bar popover), e.g. `"240W EPR · 40G"`.
+    public var badgeSummary: String {
+        var parts: [String] = []
+        if !vbusThroughCable {
+            parts.append("No VBUS")
+        } else if let w = maxPowerW {
+            parts.append(eprCapable ? "\(w)W EPR" : "\(w)W")
+        } else if let a = maxCurrentA {
+            parts.append("\(a)A")
+        }
+        if let usbSpeed {
+            let shortSpeed: String = if usbSpeed.contains("80 Gbps") {
+                "80G"
+            } else if usbSpeed.contains("40 Gbps") {
+                "40G"
+            } else if usbSpeed.contains("10–20 Gbps") {
+                "20G"
+            } else if usbSpeed.contains("10 Gbps") {
+                "10G"
+            } else if usbSpeed.contains("5 Gbps") {
+                "5G"
+            } else {
+                usbSpeed
+            }
+            parts.append(shortSpeed)
+        }
+        return parts.isEmpty ? (isActive ? "Active" : "Passive") : parts.joined(separator: " · ")
+    }
+
+    /// Compact summary for tables, e.g. `"5A · 240W EPR · 40 Gbps"` or `"3A · 60W · USB 2.0"`.
+    public var compactSummary: String {
+        var parts: [String] = []
+        if !vbusThroughCable {
+            parts.append("No VBUS")
+        } else {
+            if let a = maxCurrentA { parts.append("\(a)A") }
+            if let w = maxPowerW {
+                parts.append(eprCapable ? "\(w)W EPR" : "\(w)W")
+            } else if eprCapable {
+                parts.append("EPR")
+            }
+        }
+        if let usbSpeed { parts.append(usbSpeed) }
+        return parts.isEmpty ? (isActive ? "Active" : "Passive") : parts.joined(separator: " · ")
+    }
+
+    /// Full human-readable summary, e.g. `"Passive · 5A · 50V (240W EPR) · USB4 Gen 3 (40 Gbps) · ~1 m"`.
+    public var summary: String {
+        var parts: [String] = [isActive ? "Active" : "Passive"]
+        if !vbusThroughCable {
+            parts.append("No VBUS")
+        } else {
+            if let a = maxCurrentA { parts.append("\(a)A") }
+            if let v = maxVoltageV {
+                if let w = maxPowerW {
+                    parts.append(eprCapable ? "\(v)V (\(w)W EPR)" : "\(v)V (\(w)W)")
+                } else {
+                    parts.append("\(v)V")
+                }
+            } else if eprCapable {
+                parts.append("EPR 240W")
+            }
+        }
+        if let usbSpeed { parts.append(usbSpeed) }
+        if let latencyText { parts.append(latencyText) }
+        return parts.joined(separator: " · ")
+    }
+}
+
 public enum USBPD {
     /// Decodes capability flags from the first Fixed Supply PDO (raw word 0).
     /// Returns nil when the word is zero or not a Fixed Supply PDO.
@@ -181,6 +301,97 @@ public enum USBPD {
             dfpProductType: Int((raw >> 23) & 0x7),
             connectorType: Int((raw >> 21) & 0x3),
             vendorID: Int(raw & 0xFFFF))
+    }
+
+    /// Decodes USB-PD `SOP'` cable eMarker VDOs (`VDO[0]` ID Header + `VDO[3]` Passive Cable VDO /
+    /// Active Cable VDO 1, per USB-PD 3.0/3.1/3.2 Tables 6-42 and 6-43).
+    /// `specRevision` is the 1-based IOPort revision (`2` = PD 2.0, `3` = PD 3.0/3.1), when available.
+    public static func decodeCableVDO(idHeader: UInt32, cableVDO: UInt32, specRevision: Int? = nil) -> PDCableVDO? {
+        let ufpType = Int((idHeader >> 27) & 0x7)
+        guard ufpType == 3 || ufpType == 4 else { return nil }
+        let isActive = ufpType == 4
+        let isPD2 = specRevision == 2
+
+        let hwVersion = Int((cableVDO >> 28) & 0xF)
+        let fwVersion = Int((cableVDO >> 24) & 0xF)
+        let connCode = Int((cableVDO >> 18) & 0x3)
+        let connectorType: String? = switch connCode {
+        case 2: "USB-C"
+        case 3: "Captive"
+        default: nil
+        }
+
+        let latencyCode = Int((cableVDO >> 13) & 0xF)
+        let latencyText: String? = switch latencyCode {
+        case 1: "~1 m"
+        case 2: "~2 m"
+        case 3: "~3 m"
+        case 4: "~4 m"
+        case 5: "~5 m"
+        case 6: "~6 m"
+        case 7: "~7 m"
+        case 8: isActive ? "~100 m" : ">7 m"
+        case 9 where isActive: "~200 m"
+        case 10 where isActive: "~300 m"
+        default: nil
+        }
+
+        let vbusThroughCable = isActive ? (((cableVDO >> 4) & 1) == 1) : true
+        let sopDoublePrimePresent = isActive && (((cableVDO >> 3) & 1) == 1)
+
+        let currentCode = Int((cableVDO >> 5) & 0x3)
+        let maxCurrentA: Int? = if !vbusThroughCable {
+            nil
+        } else {
+            switch currentCode {
+            case 1: 3
+            case 2: 5
+            default: nil
+            }
+        }
+
+        // PD 2.0 used bits [10:9] for SSTX directionality (all PD 2.0 cables are 20 V max).
+        // PD 3.0/3.1/3.2 Table 6-42/6-43 encodes Maximum VBUS Voltage in bits [10:9].
+        let maxVoltageV: Int? = if !vbusThroughCable {
+            nil
+        } else if isPD2 {
+            20
+        } else {
+            switch Int((cableVDO >> 9) & 0x3) {
+            case 0: 20
+            case 1: 30
+            case 2: 40
+            case 3: 50
+            default: nil
+            }
+        }
+
+        // PD 3.1 EPR cables advertise Maximum VBUS Voltage = 50 V (bits [10:9] == 11b) and/or bit 17.
+        let eprBit17 = !isPD2 && (((cableVDO >> 17) & 1) == 1)
+        let eprCapable = vbusThroughCable && (eprBit17 || maxVoltageV == 50)
+
+        let speedCode = Int(cableVDO & 0x7)
+        let usbSpeed: String? = switch speedCode {
+        case 0: "USB 2.0"
+        case 1: isPD2 ? "USB 3.1 Gen 1 (5 Gbps)" : "USB 3.2 Gen 1 (5 Gbps)"
+        case 2: isPD2 ? "USB 3.1 Gen 2 (10 Gbps)" : "USB 3.2 / USB4 Gen 2 (10–20 Gbps)"
+        case 3: "USB4 Gen 3 (40 Gbps)"
+        case 4: "USB4 Gen 4 (80 Gbps)"
+        default: nil
+        }
+
+        return PDCableVDO(
+            isActive: isActive,
+            maxCurrentA: maxCurrentA,
+            maxVoltageV: maxVoltageV,
+            eprCapable: eprCapable,
+            usbSpeed: usbSpeed,
+            latencyText: latencyText,
+            vbusThroughCable: vbusThroughCable,
+            sopDoublePrimePresent: sopDoublePrimePresent,
+            connectorType: connectorType,
+            hwVersion: hwVersion,
+            fwVersion: fwVersion)
     }
 
     /// Decodes one source PDO. Returns nil for an empty (zero) slot.

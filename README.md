@@ -19,7 +19,8 @@ macOS menu bar utility and CLI (`batt`) for real-time system power, charger inpu
     - *Power Limits & Controller*: `PowerDistribution` IPD budget, PMU limits (`CHI1`/`CHA1`), hardware input ceiling (`CHIM`), live charger target (`CHBV`/`CHBI`), gas-gauge request (`B0RV`/`B0RI`), charging/slow-charging/thermal-limit status
     - *Adapter Identity*: name, manufacturer, USB-PD `SOP` product type (`Power Brick`, hub, etc.), VID/PID (resolved against the embedded 13,900+ entry USB-IF vendor database), `bcdDevice`, family code, serial, and partner battery (when supported)
     - *USB-PD Negotiation & Profiles*: active contract, physical port (`USB-C #1–#3`, `MagSafe 3`) + CC1/CC2 orientation, detected source modes (`USB-PD` / `Type-C Rp` / `BrickID`), PDO #1 capability flags, and 1–13 slot SPR/EPR profile table
-    - *Port Controller Diagnostics & Physical Ports*: firmware version, input FET state, `Status Reg` / `Data Status Reg`, attach/detach & error counters, and an overview of every physical USB-C / MagSafe port
+    - *Power Output (Mac as Source) & Cable eMarker*: when supplying outgoing USB-C power (even on battery), displays live outgoing `V × A` / `W`, negotiated VBUS contract & wake/sleep power pools (`PowerOutDetails`), port roles (`Source · DFP · VCONN`), connected USB device name & link speed, and decoded USB-PD `SOP'`/`SOP''` cable eMarker specs (Passive/Active, 3A/5A, 20V–50V / 240W EPR, USB speed up to USB4 Gen 4, latency length, cable vendor VID/PID)
+    - *Port Controller Diagnostics & Physical Ports*: firmware version, input FET state, `Status Reg` / `Data Status Reg`, attach/detach & error counters, and an overview of every physical USB-C / MagSafe port (Power In, Power Out, Connected, Idle)
   - **Battery**: charge metrics, three health metrics, temperatures, per-cell voltages, gas gauge & cell vendor (`ManufacturerData`), and decoded `NotChargingReason` bitmask
   - **Health Trend**: daily battery health log and trend chart
   - **Raw Data**: searchable, copyable dump of SMC, IOPS, `IOPort`, `system_profiler`, and `AppleSmartBattery` keys with inline descriptions
@@ -97,8 +98,8 @@ When plugged in while the battery is still discharging (charger underpowered for
 | Charger target / limits & gauge request | SMC `CHBI`, `CHBV`, `CHIM`, `B0RI`, `B0RV` | 1 s |
 | Battery power (+ chg, − dis), voltage, current | SMC `B0AP`, `B0AV`, `B0AC` | 1 s |
 | Battery temps, cell voltages, true SoC, remaining mAh | SMC `TB0T`–`TB2T`, `SBA1`–`SBA3`, `SBAS`, `SBAR` | 1 s |
-| Capacity, cycles, `PowerDistribution`, `ChargerData`, `PortControllerInfo`, `FedDetails` | IORegistry `AppleSmartBattery` | ~30 s / on change |
-| Physical ports, CC orientation, `Status Reg`, USB-PD `SOP` identity | IORegistry `IOPort` (`AppleHPM`) | ~30 s / on change |
+| Capacity, cycles, `PowerDistribution`, `PowerOutDetails`, `ChargerData`, `PortControllerInfo`, `FedDetails` | IORegistry `AppleSmartBattery` | ~30 s / on change |
+| Physical ports, CC orientation, `Status Reg`, USB-PD `SOP` / `SOP'` / `SOP''` eMarker & USB link | IORegistry `IOPort` (`AppleHPM`) | ~30 s / on change |
 | Per-port Type-C Rp & BrickID currents | SMC `D<p>Rp`, `D<p>BI` | ~30 s / on change |
 | System time estimate & adapter details | IOPS (`IOPSCopyPowerSourcesInfo` / `IOPSCopyExternalPowerAdapterDetails`) | On change |
 | Apple Maximum Capacity & condition | `system_profiler SPPowerDataType` | Launch, plug-in, every 6 h |

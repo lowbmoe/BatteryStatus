@@ -321,4 +321,122 @@ struct SnapshotTests {
         #expect(abs(session.energyIntoBatteryWh - (125 * 10.0 / 3600)) < 0.0001)
         #expect(session.durationMinutes(at: start.addingTimeInterval(185)) == 3)
     }
+
+    @Test func powerOutAndCableEMarkerResolveWhileOnBatteryAndSimultaneousCharging() throws {
+        // Parse AppleSmartBattery with live PowerOutDetails (Mac sourcing 10.37 W to Pixel 11 Pro on Port 3)
+        let rawBattery: [String: Any] = [
+            "BatteryInstalled": true,
+            "CurrentCapacity": 33,
+            "MaxCapacity": 100,
+            "ExternalConnected": false,
+            "PortControllerInfo": [
+                ["PortControllerFetStatus": 0, "PortControllerLoserReason": 1, "PortControllerPortPDO": []],
+                ["PortControllerFetStatus": 0, "PortControllerLoserReason": 1, "PortControllerPortPDO": []],
+                ["PortControllerFetStatus": 130, "PortControllerLoserReason": 1, "PortControllerAttachCount": 13, "PortControllerPortPDO": [906_072_154]],
+                ["PortControllerFetStatus": 0, "PortControllerLoserReason": 1, "PortControllerPortPDO": []],
+            ],
+            "FedDetails": [
+                ["FedVendorID": 0, "FedProductID": 0],
+                ["FedVendorID": 0, "FedProductID": 0],
+                ["FedVendorID": 6353, "FedProductID": 20193, "FedPdSpecRevision": 2, "FedDualRolePower": 1, "FedPortPowerRole": 1],
+                ["FedVendorID": 0, "FedProductID": 0],
+            ],
+            "PowerOutDetails": [
+                [
+                    "PortIndex": 3,
+                    "PortType": 0,
+                    "PowerState": 0,
+                    "ConfiguredVoltage": 5000,
+                    "ConfiguredCurrent": 3000,
+                    "PDPowermW": 15000,
+                    "AdapterVoltage": 5184,
+                    "Current": 2000,
+                    "Watts": 10369,
+                    "FilteredPower": 10325,
+                    "USBWakePoolPowermW": 2500,
+                    "USBSleepPoolPowermW": 0,
+                    "VConnCurrent": 12,
+                    "VConnMaxCurrent": 330,
+                    "VConnPower": 60,
+                ],
+            ],
+        ]
+        let battery = BatteryRegistryParser.parse(rawBattery)
+        #expect(battery.powerOut.count == 1)
+        #expect(battery.powerOut[0].portIndex == 3)
+        #expect(battery.powerOut[0].livePowerW == 10.369)
+        #expect(battery.powerOut[0].negotiatedPowerW == 15.0)
+
+        // Build Port-USB-C@3 with Status Reg = 0x108280FD (Plug=1, Source=1, DFP=1, VCONN=1),
+        // SOP (Google Pixel 11 Pro), SOP' (240W EPR USB4 cable), and USB2 child.
+        func le(_ word: UInt32) -> Data {
+            Data([UInt8(word & 0xFF), UInt8((word >> 8) & 0xFF), UInt8((word >> 16) & 0xFF), UInt8((word >> 24) & 0xFF)])
+        }
+        let sopPrimeVDO0: UInt32 = (3 << 27) | (3 << 21) | 0x05AC
+        let sopPrimeVDO3: UInt32 = (2 << 18) | (1 << 17) | (1 << 13) | (3 << 9) | (2 << 5) | 3
+        let port3 = try #require(IOPortParser.parse(
+            portProps: [
+                "PortTypeDescription": "USB-C",
+                "PortNumber": 3,
+                "PortDescription": "Port-USB-C@3",
+                "FeaturesSupported": ["TRM", "Power In"],
+                "ConnectionActive": true,
+                "PlugOrientation": 2,
+                "Status Reg": Data([0xFD, 0x80, 0x82, 0x10]),
+            ],
+            parentRID: 2,
+            ccProps: ["Active": true],
+            sopProps: [
+                "Vendor ID": 6353,
+                "Product ID": 20193,
+                "Specification Revision": 3,
+                "Metadata": ["VDOs": [le(0xD140_18D1)]],
+            ],
+            sopPrimeProps: [
+                "Vendor ID": 0x05AC,
+                "Product ID": 0x7204,
+                "Specification Revision": 3,
+                "Product Type Description": "Passive Cable",
+                "Metadata": ["VDOs": [le(sopPrimeVDO0), le(0), le(0x7204_0001), le(sopPrimeVDO3)]],
+            ],
+            usbProps: [
+                "Active": true,
+                "Product": "Pixel 11 Pro",
+                "Manufacturer": "Google",
+                "Vendor ID": 6353,
+                "Product ID": 20199,
+                "GenerationDescription": "USB 2.0",
+                "DataRateDescription": "480 Mbps (High Speed)",
+            ]))
+        #expect(port3.statusPortRole == "Source")
+        #expect(port3.statusDataRole == "DFP")
+        #expect(port3.statusVconnActive == true)
+        #expect(port3.cableSOPPrime?.cableVDO?.maxPowerW == 240)
+        #expect(port3.usbDevice?.productName == "Pixel 11 Pro")
+
+        let port1 = PhysicalPortInfo(rid: 0, portType: "USB-C", portNumber: 1, portDescription: "Port-USB-C@1")
+        let port2 = PhysicalPortInfo(rid: 1, portType: "USB-C", portNumber: 2, portDescription: "Port-USB-C@2")
+        let magSafe = PhysicalPortInfo(rid: 5, portType: "MagSafe 3", portNumber: 1, portDescription: "Port-MagSafe 3@1")
+
+        let snap = Snapshot.build(smcSample: nil, battery: battery, powerSource: nil,
+                                  iopsAdapter: nil, apple: nil,
+                                  ioPorts: [port1, port2, port3, magSafe])
+        // Charger remains disconnected (no stale PD input), while powerOut & ports are populated.
+        #expect(snap.charger == .disconnected)
+        #expect(snap.powerOut.count == 1)
+        let out = try #require(snap.powerOut.first)
+        #expect(out.portName == "USB-C #3")
+        #expect(out.titleText == "Pixel 11 Pro")
+        #expect(out.livePowerW == 10.369)
+        #expect(out.negotiatedContractText == "5V × 3A (15 W)")
+        #expect(out.roleSummary == "Source · DFP · VCONN")
+        #expect(out.cableVDO?.maxPowerW == 240)
+        #expect(out.cableVendorName == "Apple")
+        #expect(snap.totalPowerOutW == 10.369)
+        #expect(snap.ports.count == 4)
+        #expect(snap.ports[2].isPowerOut)
+        #expect(snap.ports[2].deviceName == "Pixel 11 Pro")
+        #expect(snap.ports[2].cableCompactSummary == "240W EPR · 40G")
+        #expect(!snap.ports[3].isPowerOut)  // MagSafe #1 never collides with PowerOutDetails
+    }
 }

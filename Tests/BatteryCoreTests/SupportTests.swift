@@ -116,3 +116,35 @@ struct HealthLogTests {
         #expect(abs((record("x").measuredHealthPercent ?? 0) - 82.716) < 0.001)
     }
 }
+
+struct SingleInstanceLockTests {
+    @Test func exclusiveLockBlocksSecondAcquisitionAndReleasesCleanly() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lock-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("instance.lock")
+
+        let first: SingleInstanceLock
+        switch SingleInstanceLock.tryAcquire(at: url) {
+        case let .acquired(lock): first = lock
+        default:
+            Issue.record("Expected first lock acquisition to succeed")
+            return
+        }
+
+        switch SingleInstanceLock.tryAcquire(at: url) {
+        case let .alreadyRunning(holderPID):
+            #expect(holderPID == getpid())
+        default:
+            Issue.record("Expected second lock acquisition to report alreadyRunning")
+        }
+
+        first.release()
+
+        switch SingleInstanceLock.tryAcquire(at: url) {
+        case let .acquired(reacquired):
+            reacquired.release()
+        default:
+            Issue.record("Expected lock re-acquisition to succeed after release")
+        }
+    }
+}

@@ -269,46 +269,88 @@ private struct ChargerSummary: View {
 
     var body: some View {
         let c = snapshot.charger
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text("Charger").foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
-            if c.connected {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text(c.titleText).lineLimit(1)
-                        Spacer()
-                        if let w = c.ratedW {
-                            Text("\(w) W rated").foregroundStyle(.secondary)
-                        } else if let cap = c.capabilityW {
-                            Text("~\(cap) W max").foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text("Charger").foregroundStyle(.secondary).frame(width: 66, alignment: .leading)
+                if c.connected {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text(c.titleText).lineLimit(1)
+                            Spacer()
+                            if let w = c.ratedW {
+                                Text("\(w) W rated").foregroundStyle(.secondary)
+                            } else if let cap = c.capabilityW {
+                                Text("~\(cap) W max").foregroundStyle(.secondary)
+                            }
+                        }
+                        let electrical: String? = {
+                            guard let v = snapshot.live?.adapterV, let a = snapshot.live?.adapterA else { return nil }
+                            return "\(Format.volts(v)) × \(Format.amps(a))"
+                        }()
+                        let line2 = [electrical, c.compactContractText.map { "Contract \($0)" }]
+                            .compactMap { $0 }
+                            .joined(separator: " · ")
+                        Text(line2.isEmpty ? Format.dash : line2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+
+                        let line3Parts: [String] = [
+                            c.portDisplayText,
+                            c.orientationText,
+                            Format.pdRevision(c.pdSpecRevision).map { "PD \($0)" },
+                            c.powerDistribution?.inputPowerW.map { "PMU \(Format.watts($0, decimals: 0))" },
+                            c.cableVDO?.badgeSummary,
+                        ].compactMap { $0 }
+                        Text(line3Parts.isEmpty ? (c.familyName ?? Format.dash) : line3Parts.joined(separator: " · "))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                } else {
+                    Text("Not Connected")
+                    Spacer()
+                }
+            }
+            if !snapshot.powerOut.isEmpty {
+                ForEach(snapshot.powerOut) { out in
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text(out.id == snapshot.powerOut.first?.id ? "Power Out" : "")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 66, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text(out.titleText).lineLimit(1)
+                                Spacer()
+                                if let w = out.livePowerW {
+                                    Text(Format.watts(w)).foregroundStyle(Palette.charger)
+                                } else if let cap = out.negotiatedPowerW {
+                                    Text("\(Format.watts(cap, decimals: 0)) cap").foregroundStyle(.secondary)
+                                }
+                            }
+                            let subParts: [String] = [
+                                out.portName,
+                                out.negotiatedContractText,
+                            ].compactMap { $0 }
+                            if !subParts.isEmpty {
+                                Text(subParts.joined(separator: " · "))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                            if let badge = out.cableVDO?.badgeSummary ?? out.cableSummary {
+                                let cableParts = [out.cableVendorName, badge].compactMap { $0 }
+                                Text("Cable · \(cableParts.joined(separator: " · "))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
                         }
                     }
-                    let electrical: String? = {
-                        guard let v = snapshot.live?.adapterV, let a = snapshot.live?.adapterA else { return nil }
-                        return "\(Format.volts(v)) × \(Format.amps(a))"
-                    }()
-                    let line2 = [electrical, c.compactContractText.map { "Contract \($0)" }]
-                        .compactMap { $0 }
-                        .joined(separator: " · ")
-                    Text(line2.isEmpty ? Format.dash : line2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-
-                    let line3Parts: [String] = [
-                        c.portDisplayText,
-                        c.orientationText,
-                        Format.pdRevision(c.pdSpecRevision).map { "PD \($0)" },
-                        c.powerDistribution?.inputPowerW.map { "PMU \(Format.watts($0, decimals: 0))" },
-                    ].compactMap { $0 }
-                    Text(line3Parts.isEmpty ? (c.familyName ?? Format.dash) : line3Parts.joined(separator: " · "))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
                 }
-            } else {
-                Text("Not Connected")
-                Spacer()
             }
         }
         .font(.subheadline)
@@ -322,7 +364,7 @@ private struct BatterySummary: View {
     var body: some View {
         let b = snapshot.battery
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text("Battery").foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
+            Text("Battery").foregroundStyle(.secondary).frame(width: 66, alignment: .leading)
             if let b {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
