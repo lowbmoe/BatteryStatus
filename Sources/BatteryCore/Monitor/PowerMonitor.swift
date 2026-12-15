@@ -54,12 +54,22 @@ public final class PowerMonitor {
 
     public static let smoothingWindow: TimeInterval = 3
     public static let registryInterval: TimeInterval = 30
+    /// Faster registry / IOPort sync interval while one or more USB-C ports are sourcing power.
+    public static let activePowerOutRegistryInterval: TimeInterval = 5
     public static let profilerInterval: TimeInterval = 6 * 3600
+
+    private struct PortSignature: Equatable {
+        let index: Int
+        let plugged: Bool
+        let source: Bool
+        let pdMW: Int
+    }
 
     @ObservationIgnored private let sampler: LiveSampler
     @ObservationIgnored private let healthLog: HealthLog
     @ObservationIgnored private let chargeLog: ChargeLog
     @ObservationIgnored private var loopTask: Task<Void, Never>?
+    @ObservationIgnored private var portFollowUpTask: Task<Void, Never>?
     @ObservationIgnored private var observer: PowerSourceObserver?
     @ObservationIgnored private var workspaceObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var recentSamples: [LiveSample] = []
@@ -72,6 +82,8 @@ public final class PowerMonitor {
     @ObservationIgnored private var iopsAdapter: AdapterDetails?
     @ObservationIgnored private var ioPorts: [PhysicalPortInfo] = []
     @ObservationIgnored private var portOptions: PortSMCOptions?
+    @ObservationIgnored private var livePowerOut: [LivePortPowerOut] = []
+    @ObservationIgnored private var lastPortSignature: [PortSignature]?
     @ObservationIgnored private var apple: AppleReport?
     @ObservationIgnored private var lastRegistryRead = Date.distantPast
     @ObservationIgnored private var profilerRunning = false
@@ -161,6 +173,8 @@ public final class PowerMonitor {
     private func stopLoop() {
         loopTask?.cancel()
         loopTask = nil
+        portFollowUpTask?.cancel()
+        portFollowUpTask = nil
     }
 
     // MARK: - Refreshing
@@ -196,7 +210,23 @@ public final class PowerMonitor {
     public func refreshPortsNow() {
         let now = Date()
         refreshSlowSources()
+        sampleLivePorts()
         rebuild(now: now, sample: sampler.sample(at: now) ?? snapshot.live, appendHistory: false)
+    }
+
+    private func sampleLivePorts() {
+        let portCount = max(battery?.ports.count ?? 0, ioPorts.count, 4)
+        livePowerOut = sampler.livePowerOut(portCount: portCount)
+    }
+
+    private func schedulePortFollowUpRefresh() {
+        portFollowUpTask?.cancel()
+        portFollowUpTask = Task { [weak self] in
+            // USB enumeration (device name) & USB-PD SOP' eMarker discovery settle ~1–2 s after attach.
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self else { return }
+            self.refreshPortsNow()
+        }
     }
 
     /// Runs system_profiler in the background (Apple's maximum capacity, charger fields).
@@ -219,14 +249,28 @@ public final class PowerMonitor {
     private func powerSourceChanged() {
         let now = Date()
         refreshSlowSources()
+        sampleLivePorts()
         rebuild(now: now, sample: sampler.sample(at: now), appendHistory: false)
         recordChargeIfNeeded(from: snapshot, at: now, event: .sample)
     }
 
     private func tick() {
         let now = Date()
-        if now.timeIntervalSince(lastRegistryRead) >= Self.registryInterval {
+        sampleLivePorts()
+        let sig = livePowerOut.map {
+            PortSignature(index: $0.controllerIndex, plugged: $0.isPluggedIn,
+                          source: $0.isActiveSource, pdMW: $0.pdPowerMW ?? 0)
+        }
+        let portChanged = lastPortSignature != nil && sig != lastPortSignature
+        lastPortSignature = sig
+
+        let hasActiveOut = livePowerOut.contains(where: \.isActiveSource) || !snapshot.powerOut.isEmpty
+        let interval = hasActiveOut ? Self.activePowerOutRegistryInterval : Self.registryInterval
+        if portChanged || now.timeIntervalSince(lastRegistryRead) >= interval {
             refreshSlowSources()
+            if portChanged {
+                schedulePortFollowUpRefresh()
+            }
         }
         if let t = appleReportTime, now.timeIntervalSince(t) >= Self.profilerInterval {
             refreshAppleReport()
@@ -236,7 +280,8 @@ public final class PowerMonitor {
 
     private func rebuild(now: Date, sample: LiveSample?, appendHistory: Bool) {
         let raw = Snapshot.build(time: now, smcSample: sample, battery: battery, powerSource: powerSource,
-                                 iopsAdapter: iopsAdapter, apple: apple, ioPorts: ioPorts, portOptions: portOptions)
+                                 iopsAdapter: iopsAdapter, apple: apple, ioPorts: ioPorts,
+                                 portOptions: portOptions, livePowerOut: livePowerOut)
         snapshot = raw
 
         if let live = raw.live, recentSamples.last?.time != live.time {
@@ -247,7 +292,8 @@ public final class PowerMonitor {
         recentSamples.removeAll { now.timeIntervalSince($0.time) > window - 0.5 }
         let smoothed = LiveSample.average(recentSamples)
         display = Snapshot.build(time: now, smcSample: smoothed, battery: battery, powerSource: powerSource,
-                                 iopsAdapter: iopsAdapter, apple: apple, ioPorts: ioPorts, portOptions: portOptions)
+                                 iopsAdapter: iopsAdapter, apple: apple, ioPorts: ioPorts,
+                                 portOptions: portOptions, livePowerOut: livePowerOut)
 
         let connected = raw.charger.connected
         if connected != wasConnected {

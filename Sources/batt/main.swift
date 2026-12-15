@@ -61,13 +61,16 @@ func readSnapshot(apple: AppleReport?) -> Snapshot {
     let portOptions = ChargerResolver.activePort(registry?.info.ports ?? []).flatMap {
         sampler.portOptions(forPortIndex: $0.index)
     }
+    let portCount = max(registry?.info.ports.count ?? 0, ioPorts.count, 4)
+    let livePowerOut = sampler.livePowerOut(portCount: portCount)
     return Snapshot.build(smcSample: sampler.sample(),
                           battery: registry?.info,
                           powerSource: PowerSourcesReader.read().state,
                           iopsAdapter: PowerSourcesReader.adapterDetails().details,
                           apple: apple,
                           ioPorts: ioPorts,
-                          portOptions: portOptions)
+                          portOptions: portOptions,
+                          livePowerOut: livePowerOut)
 }
 
 if options.raw {

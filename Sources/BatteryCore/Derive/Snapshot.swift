@@ -45,7 +45,8 @@ public struct Snapshot: Sendable, Codable, Equatable {
     public static func build(time: Date = Date(), smcSample: LiveSample?, battery: BatteryInfo?,
                              powerSource: PowerSourceState?, iopsAdapter: AdapterDetails?,
                              apple: AppleReport?, ioPorts: [PhysicalPortInfo] = [],
-                             portOptions: PortSMCOptions? = nil) -> Snapshot {
+                             portOptions: PortSMCOptions? = nil,
+                             livePowerOut: [LivePortPowerOut] = []) -> Snapshot {
         let fallback = battery.map { LiveSample.fallback(from: $0, time: time) }
         let live: LiveSample?
         switch (smcSample, fallback) {
@@ -59,13 +60,15 @@ public struct Snapshot: Sendable, Codable, Equatable {
                                     batteryW: live?.batteryW, connected: connected)
         let charger = ChargerResolver.resolve(connected: connected ?? false, iops: iopsAdapter,
                                               battery: battery, apple: apple, ioPorts: ioPorts,
-                                              portOptions: portOptions)
+                                              portOptions: portOptions, livePowerOut: livePowerOut)
         let activeInIdx = charger.connected ? charger.portIndex : nil
         let powerOut = ChargerResolver.resolvePowerOutPorts(battery: battery, ioPorts: ioPorts,
-                                                            activePowerInPortIndex: activeInIdx)
+                                                            activePowerInPortIndex: activeInIdx,
+                                                            livePowerOut: livePowerOut)
         let ports = charger.allPorts.isEmpty
             ? ChargerResolver.resolvePortSummaries(battery: battery, ioPorts: ioPorts,
-                                                   activePowerInPortIndex: activeInIdx)
+                                                   activePowerInPortIndex: activeInIdx,
+                                                   livePowerOut: livePowerOut)
             : charger.allPorts
         return Snapshot(time: time, live: live, flow: flow, battery: battery,
                         powerSource: powerSource, charger: charger, apple: apple,

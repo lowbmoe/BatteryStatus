@@ -439,4 +439,131 @@ struct SnapshotTests {
         #expect(snap.ports[2].cableCompactSummary == "240W EPR · 40G")
         #expect(!snap.ports[3].isPowerOut)  // MagSafe #1 never collides with PowerOutDetails
     }
+
+    @Test func multipleSimultaneousPowerOutPortsAndFedSentinelFiltering() throws {
+        let rawBattery: [String: Any] = [
+            "BatteryInstalled": true,
+            "CurrentCapacity": 99,
+            "MaxCapacity": 100,
+            "ExternalConnected": false,
+            "PortControllerInfo": [
+                ["PortControllerFetStatus": 130, "PortControllerLoserReason": 1, "PortControllerPortPDO": []],
+                ["PortControllerFetStatus": 0, "PortControllerLoserReason": 1, "PortControllerPortPDO": []],
+                ["PortControllerFetStatus": 0, "PortControllerLoserReason": 1, "PortControllerPortPDO": []],
+                ["PortControllerFetStatus": 0, "PortControllerLoserReason": 1, "PortControllerPortPDO": []],
+            ],
+            "FedDetails": [
+                ["FedVendorID": 6353, "FedProductID": 20193, "FedPdSpecRevision": 2, "FedDualRolePower": 1, "FedPortPowerRole": 1,
+                 "FedRemainingCapacity": 65535, "FedDesignCapacity": 0, "FedStateOfCharge": 0],
+                ["FedVendorID": 0, "FedProductID": 0],
+                ["FedVendorID": 0, "FedProductID": 0, "FedPdSpecRevision": 2, "FedDualRolePower": 1, "FedPortPowerRole": 1,
+                 "FedRemainingCapacity": 65535, "FedDesignCapacity": 65535, "FedStateOfCharge": 0],
+                ["FedVendorID": 0, "FedProductID": 0],
+            ],
+            "PowerOutDetails": [
+                ["PortIndex": 1, "ConfiguredVoltage": 5000, "ConfiguredCurrent": 3000, "PDPowermW": 15000,
+                 "AdapterVoltage": 5202, "Current": 2346, "Watts": 12204, "VConnCurrent": 1, "VConnPower": 6],
+                ["PortIndex": 3, "ConfiguredVoltage": 5000, "ConfiguredCurrent": 3000, "PDPowermW": 15000,
+                 "AdapterVoltage": 5173, "Current": 2985, "Watts": 15443, "VConnCurrent": 0, "VConnPower": 0],
+            ],
+        ]
+        let battery = BatteryRegistryParser.parse(rawBattery)
+        // 65535 sentinel values must be filtered out instead of reported as partner battery capacities.
+        #expect(battery.fed[0].partnerRemainingMAh == nil)
+        #expect(battery.fed[2].partnerRemainingMAh == nil)
+        #expect(battery.fed[2].partnerDesignMAh == nil)
+
+        let p1 = PhysicalPortInfo(rid: 0, portType: "USB-C", portNumber: 1, portDescription: "Port-USB-C@1",
+                                  connectionActive: true, plugOrientation: 1, statusReg: 0x1082_80ED,
+                                  usbDevice: ConnectedUSBDevice(productName: "Pixel 11 Pro", manufacturer: "Google", vendorID: 6353, productID: 20199))
+        let p2 = PhysicalPortInfo(rid: 1, portType: "USB-C", portNumber: 2, portDescription: "Port-USB-C@2")
+        let p3 = PhysicalPortInfo(rid: 2, portType: "USB-C", portNumber: 3, portDescription: "Port-USB-C@3",
+                                  connectionActive: true, plugOrientation: 2, statusReg: 0x1002_80FF,
+                                  cableSOPPrime: USBPDPartnerIdentity(vendorID: 0x2B01, productID: 0x402B, specRevision: 3,
+                                                                      productTypeDescription: "Passive Cable",
+                                                                      vdos: [0x1860_2B01, 0, 0x402B_0000, 0x0008_4040]),
+                                  usbDevice: ConnectedUSBDevice(productName: "OnePlus 13", manufacturer: "OnePlus", vendorID: 0x22D9, productID: 0x2769))
+        let p4 = PhysicalPortInfo(rid: 5, portType: "MagSafe 3", portNumber: 1, portDescription: "Port-MagSafe 3@1")
+
+        let snap = Snapshot.build(smcSample: nil, battery: battery, powerSource: nil,
+                                  iopsAdapter: nil, apple: nil, ioPorts: [p1, p2, p3, p4])
+        #expect(snap.powerOut.count == 2)
+        #expect(snap.powerOut[0].portName == "USB-C #1")
+        #expect(snap.powerOut[0].titleText == "Pixel 11 Pro")
+        #expect(snap.powerOut[0].livePowerW == 12.204)
+        #expect(snap.powerOut[0].cableVDO == nil)
+
+        #expect(snap.powerOut[1].portName == "USB-C #3")
+        #expect(snap.powerOut[1].titleText == "OnePlus 13")
+        #expect(snap.powerOut[1].livePowerW == 15.443)
+        #expect(snap.powerOut[1].cableVendorName == "ZMI")
+        #expect(snap.powerOut[1].cableVDO?.maxPowerW == 100)
+
+        #expect(abs((snap.totalPowerOutW ?? 0) - 27.647) < 0.001)
+        #expect(snap.ports[0].isPowerOut && snap.ports[0].deviceName == "Pixel 11 Pro" && snap.ports[0].cableCompactSummary == "No eMarker")
+        #expect(!snap.ports[1].isConnected)
+        #expect(snap.ports[2].isPowerOut && snap.ports[2].deviceName == "OnePlus 13" && snap.ports[2].cableCompactSummary == "100W · USB 2.0")
+        #expect(!snap.ports[3].isPowerOut)
+    }
+
+    @Test func liveSMCPowerOutOverridesStaleRegistryAndEvictsUnpluggedPortsImmediately() throws {
+        // Registry still has stale Port 1 (12.2 W) from 20 s ago and has NOT yet populated newly plugged Port 3.
+        var battery = BatteryInfo()
+        battery.ports = [
+            PortControllerEntry(index: 0, activeRDO: 0, pdoRaw: [], pdoCount: 0, eprPDOCount: 0, maxPowerMW: nil),
+            PortControllerEntry(index: 1, activeRDO: 0, pdoRaw: [], pdoCount: 0, eprPDOCount: 0, maxPowerMW: nil),
+            PortControllerEntry(index: 2, activeRDO: 0, pdoRaw: [], pdoCount: 0, eprPDOCount: 0, maxPowerMW: nil),
+        ]
+        battery.powerOut = [
+            PowerOutEntry(portIndex: 1, configuredVoltageMV: 5000, configuredCurrentMA: 3000,
+                          pdPowerMW: 15000, liveVoltageMV: 5202, liveCurrentMA: 2346, livePowerMW: 12204),
+        ]
+
+        // Live 1 Hz SMC reports: Port 1 is UNPLUGGED, Port 3 is newly plugged Source drawing 11.39 W (15 W budget).
+        let liveSMC = [
+            LivePortPowerOut(controllerIndex: 0, isPluggedIn: false, isSource: false),
+            LivePortPowerOut(controllerIndex: 1, isPluggedIn: false, isSource: false),
+            LivePortPowerOut(controllerIndex: 2, isPluggedIn: true, isSource: true,
+                             liveVoltageMV: 5179, liveCurrentMA: 2199, livePowerMW: 11389,
+                             pdPowerMW: 15000, usbWakePoolPowerMW: 12000, usbSleepPoolPowerMW: 7500),
+        ]
+        let ioPorts = [
+            PhysicalPortInfo(rid: 0, portType: "USB-C", portNumber: 1, portDescription: "Port-USB-C@1", connectionActive: true),
+            PhysicalPortInfo(rid: 1, portType: "USB-C", portNumber: 2, portDescription: "Port-USB-C@2"),
+            PhysicalPortInfo(rid: 2, portType: "USB-C", portNumber: 3, portDescription: "Port-USB-C@3",
+                             connectionActive: true, plugOrientation: 2, statusReg: 0x1002_80FF,
+                             usbDevice: ConnectedUSBDevice(productName: "OnePlus 13", manufacturer: "OnePlus")),
+        ]
+
+        let snap = Snapshot.build(smcSample: nil, battery: battery, powerSource: nil,
+                                  iopsAdapter: nil, apple: nil, ioPorts: ioPorts,
+                                  livePowerOut: liveSMC)
+        // Stale Port 1 is evicted immediately; live Port 3 appears immediately with 11.39 W & 5V × 3A (15 W).
+        #expect(snap.powerOut.count == 1)
+        let out = try #require(snap.powerOut.first)
+        #expect(out.controllerIndex == 2)
+        #expect(out.portName == "USB-C #3")
+        #expect(out.titleText == "OnePlus 13")
+        #expect(out.livePowerMW == 11389)
+        #expect(out.negotiatedContractText == "5V × 3A (15 W)")
+        #expect(!snap.ports[0].isConnected && !snap.ports[0].isPowerOut)
+        #expect(snap.ports[2].isPowerOut && snap.ports[2].powerOutLiveMW == 11389)
+
+        // When multi-port throttling drops live SMC D3JG from 15 W → 7.5 W while PowerOutDetails
+        // still holds stale 5V × 3A (15 W), configured current recomputes to 1.5 A (not 3 A).
+        battery.powerOut = [
+            PowerOutEntry(portIndex: 3, configuredVoltageMV: 5000, configuredCurrentMA: 3000,
+                          pdPowerMW: 15000, liveVoltageMV: 5180, liveCurrentMA: 2900, livePowerMW: 15022),
+        ]
+        let throttledSMC = [
+            LivePortPowerOut(controllerIndex: 0, isPluggedIn: false, isSource: false),
+            LivePortPowerOut(controllerIndex: 1, isPluggedIn: false, isSource: false),
+            LivePortPowerOut(controllerIndex: 2, isPluggedIn: true, isSource: true,
+                             liveVoltageMV: 5190, liveCurrentMA: 1470, livePowerMW: 7629, pdPowerMW: 7500),
+        ]
+        let throttledSnap = Snapshot.build(smcSample: nil, battery: battery, powerSource: nil,
+                                           iopsAdapter: nil, apple: nil, ioPorts: ioPorts,
+                                           livePowerOut: throttledSMC)
+        #expect(throttledSnap.powerOut.first?.negotiatedContractText == "5V × 1.5A (7.5 W)")
+    }
 }

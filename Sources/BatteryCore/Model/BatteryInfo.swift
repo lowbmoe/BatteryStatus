@@ -526,10 +526,10 @@ public enum BatteryRegistryParser {
         }
         b.fed = (PV.array(top["FedDetails"]) ?? []).enumerated().compactMap { i, item in
             guard let d = PV.dict(item) else { return nil }
-            let soc = PV.int(d["FedStateOfCharge"])
-            let rem = PV.int(d["FedRemainingCapacity"])
-            let des = PV.int(d["FedDesignCapacity"])
-            let hasPartnerBattery = (soc ?? 0) > 0 || (rem ?? 0) > 0 || (des ?? 0) > 0
+            let soc = PV.int(d["FedStateOfCharge"]).flatMap { (0...100).contains($0) ? $0 : nil }
+            let rem = PV.int(d["FedRemainingCapacity"]).flatMap { (1..<65535).contains($0) ? $0 : nil }
+            let des = PV.int(d["FedDesignCapacity"]).flatMap { (1..<65535).contains($0) ? $0 : nil }
+            let hasPartnerBattery = (soc ?? 0) > 0 || rem != nil || des != nil
             return FedEntry(index: i,
                             vendorID: PV.int(d["FedVendorID"]).flatMap { $0 != 0 ? $0 : nil },
                             productID: PV.int(d["FedProductID"]).flatMap { $0 != 0 ? $0 : nil },

@@ -18,8 +18,26 @@ public enum RawKeyDescriptions {
         // Dynamic leaf patterns (e.g. PortControllerInfo[0].PortControllerIrqCntPlg).
         let leaf = normalized.split(separator: ".").last.map(String.init) ?? normalized
         if let irq = describePortControllerIRQ(leaf) { return irq }
+        if let portSMC = describePortSMCKey(leaf) { return portSMC }
         if let leafMatch = leafDescriptions[leaf] { return leafMatch }
         return nil
+    }
+
+    private static func describePortSMCKey(_ key: String) -> String? {
+        guard key.count == 4, key.first == "D" else { return nil }
+        let chars = Array(key)
+        guard let portNum = chars[1].wholeNumberValue, portNum >= 1 else { return nil }
+        let suffix = String(chars[2...3])
+        switch suffix {
+        case "JV": return "Port #\(portNum) live outgoing VBUS voltage (V)"
+        case "JI": return "Port #\(portNum) live outgoing VBUS current (A)"
+        case "JG": return "Port #\(portNum) negotiated outgoing USB-PD power budget (mW)"
+        case "JF": return "Port #\(portNum) USB wake bus power pool (mW)"
+        case "JE": return "Port #\(portNum) USB sleep bus power pool (mW)"
+        case "PR": return "Port #\(portNum) USB-PD power role (1 = Source, 0 = Sink)"
+        case "pi": return "Port #\(portNum) plug-in present flag"
+        default: return nil
+        }
     }
 
     private static let scopedDescriptions: [RawDataSection: [String: String]] = [

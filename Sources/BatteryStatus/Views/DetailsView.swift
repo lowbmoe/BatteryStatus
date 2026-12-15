@@ -464,10 +464,16 @@ struct ChargerSection: View {
                         controllerDiagnosticsSection(c: c)
                     } else {
                         Section("Charger Input") {
-                            Row("Status", "Not Connected",
-                                note: s.powerOut.isEmpty
-                                    ? "Connect a charger to see USB-PD input profiles and live input power"
-                                    : "Running on battery while supplying outgoing USB-C power")
+                            let statusNote: String = {
+                                if s.powerOut.isEmpty {
+                                    return "Connect a charger to see USB-PD input profiles and live input power"
+                                }
+                                if s.powerOut.count > 1, let total = s.totalPowerOutW {
+                                    return "Running on battery · Supplying \(Format.watts(total)) across \(s.powerOut.count) USB-C ports"
+                                }
+                                return "Running on battery while supplying outgoing USB-C power"
+                            }()
+                            Row("Status", "Not Connected", note: statusNote)
                         }
                     }
                     powerOutSections(ports: s.powerOut)
@@ -772,75 +778,98 @@ struct ChargerSection: View {
         }
     }
 
+    private enum PowerOutSectionItem: Identifiable {
+        case output(PowerOutPortInfo)
+        case cable(PowerOutPortInfo)
+
+        var id: String {
+            switch self {
+            case let .output(p): return "out-\(p.controllerIndex)"
+            case let .cable(p): return "cable-\(p.controllerIndex)"
+            }
+        }
+    }
+
     @ViewBuilder
     private func powerOutSections(ports: [PowerOutPortInfo]) -> some View {
-        ForEach(ports) { port in
-            let headerTitle: String = {
-                let cc = port.orientationText.map { " (\($0))" } ?? ""
-                return "Power Output · \(port.portName)\(cc)"
-            }()
-            Section(headerTitle) {
-                if port.livePowerW != nil || port.liveVoltageV != nil || port.liveCurrentA != nil {
-                    let vaText: String? = {
-                        guard let v = port.liveVoltageV, let a = port.liveCurrentA else { return nil }
-                        return "\(Format.volts(v)) × \(Format.amps(a))"
-                    }()
-                    let filteredNote = port.filteredPowerW.map { "Filtered \(Format.watts($0))" }
-                    let liveNotes = [vaText, filteredNote].compactMap { $0 }
-                    Row("Live Output", Format.watts(port.livePowerW),
-                        note: liveNotes.isEmpty ? nil : liveNotes.joined(separator: " · "))
-                }
-
-                if let negotiated = port.negotiatedContractText {
-                    let poolNotes = [
-                        port.usbWakePoolPowerMW.flatMap { $0 > 0 ? "Wake pool \(Format.watts(Double($0) / 1000))" : nil },
-                        port.usbSleepPoolPowerMW.flatMap { $0 > 0 ? "Sleep pool \(Format.watts(Double($0) / 1000))" : nil },
-                    ].compactMap { $0 }
-                    Row("Negotiated Output", negotiated,
-                        note: poolNotes.isEmpty ? "Mac outgoing VBUS contract (PowerOutDetails)" : poolNotes.joined(separator: " · "))
-                }
-
-                if let role = port.roleSummary {
-                    let vconnNote: String? = {
-                        var parts: [String] = []
-                        if let ma = port.vconnCurrentMA, ma > 0 { parts.append("VCONN \(ma) mA") }
-                        if let mw = port.vconnPowerMW, mw > 0 { parts.append(Format.watts(Double(mw) / 1000)) }
-                        if let maxMA = port.vconnMaxCurrentMA { parts.append("VCONN limit \(maxMA) mA") }
-                        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-                    }()
-                    Row("Port Role", role, note: vconnNote)
-                }
-
-                let deviceNotes = [
-                    port.manufacturer ?? port.vendorName,
-                    port.partnerIdentity?.productTypeName,
-                    Format.pdRevision(port.pdSpecRevision).map { "PD \($0)" },
-                    port.dualRolePower == true ? "Dual-Role Power" : nil,
-                ].compactMap { $0 }
-                Row("Device", port.titleText,
-                    note: deviceNotes.isEmpty ? nil : deviceNotes.joined(separator: " · "))
-
-                if let speed = port.usbSpeed {
-                    Row("Device USB Link", speed)
-                }
-
-                if port.vendorID != nil || port.productID != nil {
-                    let legalNote: String? = {
-                        guard let reg = port.vendorRegisteredName, reg != port.vendorName else { return nil }
-                        return reg
-                    }()
-                    let vidNotes = [
-                        legalNote,
-                        port.bcdDevice.map { "bcdDevice \(Format.hex16($0))" },
-                        port.certStatXID.map { "XID \(String(format: "0x%08X", $0))" },
-                    ].compactMap { $0 }
-                    Row("Device VID / PID",
-                        "\(Format.hex16(port.vendorID))\(port.vendorName.map { " (\($0))" } ?? "") / \(Format.hex16(port.productID))",
-                        note: vidNotes.isEmpty ? nil : vidNotes.joined(separator: " · "))
-                }
-            }
-
+        let items: [PowerOutSectionItem] = ports.flatMap { port -> [PowerOutSectionItem] in
+            var out: [PowerOutSectionItem] = [.output(port)]
             if port.cableSummary != nil || port.cableVendorID != nil || port.vconnActive == true {
+                out.append(.cable(port))
+            }
+            return out
+        }
+        ForEach(items) { item in
+            switch item {
+            case let .output(port):
+                let headerTitle: String = {
+                    let cc = port.orientationText.map { " (\($0))" } ?? ""
+                    return "Power Output · \(port.portName)\(cc)"
+                }()
+                Section(headerTitle) {
+                    if port.livePowerW != nil || port.liveVoltageV != nil || port.liveCurrentA != nil {
+                        let vaText: String? = {
+                            guard let v = port.liveVoltageV, let a = port.liveCurrentA else { return nil }
+                            return "\(Format.volts(v)) × \(Format.amps(a))"
+                        }()
+                        let filteredNote = port.filteredPowerW.map { "Filtered \(Format.watts($0))" }
+                        let liveNotes = [vaText, filteredNote].compactMap { $0 }
+                        Row("Live Output", Format.watts(port.livePowerW),
+                            note: liveNotes.isEmpty ? nil : liveNotes.joined(separator: " · "))
+                    }
+
+                    if let negotiated = port.negotiatedContractText {
+                        let poolNotes = [
+                            port.usbWakePoolPowerMW.flatMap { $0 > 0 ? "Wake pool \(Format.watts(Double($0) / 1000))" : nil },
+                            port.usbSleepPoolPowerMW.flatMap { $0 > 0 ? "Sleep pool \(Format.watts(Double($0) / 1000))" : nil },
+                        ].compactMap { $0 }
+                        Row("Negotiated Output", negotiated,
+                            note: poolNotes.isEmpty ? "Mac outgoing VBUS contract (PowerOutDetails)" : poolNotes.joined(separator: " · "))
+                    }
+
+                    if let role = port.roleSummary {
+                        let vconnNote: String? = {
+                            var parts: [String] = []
+                            if let ma = port.vconnCurrentMA, ma > 0 { parts.append("VCONN \(ma) mA") }
+                            if let mw = port.vconnPowerMW, mw > 0 {
+                                parts.append(mw < 1000 ? "\(mw) mW" : Format.watts(Double(mw) / 1000))
+                            }
+                            if let maxMA = port.vconnMaxCurrentMA { parts.append("VCONN limit \(maxMA) mA") }
+                            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+                        }()
+                        Row("Port Role", role, note: vconnNote)
+                    }
+
+                    let deviceNotes = [
+                        port.manufacturer ?? port.vendorName,
+                        port.partnerIdentity?.productTypeName,
+                        Format.pdRevision(port.pdSpecRevision).map { "PD \($0)" },
+                        port.dualRolePower == true ? "Dual-Role Power" : nil,
+                    ].compactMap { $0 }
+                    Row("Device", port.titleText,
+                        note: deviceNotes.isEmpty ? nil : deviceNotes.joined(separator: " · "))
+
+                    if let speed = port.usbSpeed {
+                        Row("Device USB Link", speed)
+                    }
+
+                    if port.vendorID != nil || port.productID != nil {
+                        let legalNote: String? = {
+                            guard let reg = port.vendorRegisteredName, reg != port.vendorName else { return nil }
+                            return reg
+                        }()
+                        let vidNotes = [
+                            legalNote,
+                            port.bcdDevice.map { "bcdDevice \(Format.hex16($0))" },
+                            port.certStatXID.map { "XID \(String(format: "0x%08X", $0))" },
+                        ].compactMap { $0 }
+                        Row("Device VID / PID",
+                            "\(Format.hex16(port.vendorID))\(port.vendorName.map { " (\($0))" } ?? "") / \(Format.hex16(port.productID))",
+                            note: vidNotes.isEmpty ? nil : vidNotes.joined(separator: " · "))
+                    }
+                }
+
+            case let .cable(port):
                 Section("Type-C Cable (eMarker) · \(port.portName)") {
                     if let vdo = port.cableVDO {
                         let typeNotes = [
@@ -1045,16 +1074,21 @@ private struct PortsTable: View {
                 let eventsText = (port.connectionCount ?? port.attachCount).map(String.init) ?? Format.dash
                 let stateColor: Color = port.isActivePower ? Palette.battery : (port.isPowerOut ? Palette.charger : .secondary)
                 GridRow {
-                    Text(port.name)
+                    Text(port.name).lineLimit(1)
                     Text(stateText)
+                        .lineLimit(1)
                         .foregroundStyle(stateColor)
                     Text(port.orientationText ?? Format.dash)
+                        .lineLimit(1)
                         .foregroundStyle(.secondary)
                     Text(deviceText)
+                        .lineLimit(1)
                         .foregroundStyle(port.isConnected ? .primary : .secondary)
                     Text(cableText)
+                        .lineLimit(1)
                         .foregroundStyle(port.cableCompactSummary != nil && port.cableCompactSummary != "No eMarker" ? .primary : .secondary)
                     Text(eventsText)
+                        .lineLimit(1)
                         .foregroundStyle(.secondary)
                 }
                 .monospacedDigit()

@@ -10,6 +10,7 @@ struct PanelView: View {
         PanelContent(snapshot: monitor.display,
                      history: monitor.history.recent(seconds: 600, now: monitor.display.time),
                      chargeEntries: monitor.chargeEntries)
+            .onAppear { monitor.refreshPortsNow() }
     }
 }
 
@@ -53,6 +54,7 @@ struct PanelContent: View {
         }
         .padding(14)
         .frame(width: 360)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -314,9 +316,24 @@ private struct ChargerSummary: View {
                 }
             }
             if !snapshot.powerOut.isEmpty {
+                if snapshot.powerOut.count > 1 {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text("Power Out")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 66, alignment: .leading)
+                        Text("\(snapshot.powerOut.count) devices")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if let total = snapshot.totalPowerOutW {
+                            Text(Format.watts(total))
+                                .fontWeight(.medium)
+                                .foregroundStyle(Palette.charger)
+                        }
+                    }
+                }
                 ForEach(snapshot.powerOut) { out in
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text(out.id == snapshot.powerOut.first?.id ? "Power Out" : "")
+                        Text(snapshot.powerOut.count == 1 ? "Power Out" : "")
                             .foregroundStyle(.secondary)
                             .frame(width: 66, alignment: .leading)
                         VStack(alignment: .leading, spacing: 2) {

@@ -400,7 +400,8 @@ public enum ChargerResolver {
     /// because the port controller keeps the last contract after unplugging.
     public static func resolve(connected: Bool, iops: AdapterDetails?, battery: BatteryInfo?,
                                apple: AppleReport?, ioPorts: [PhysicalPortInfo] = [],
-                               portOptions: PortSMCOptions? = nil) -> ChargerInfo {
+                               portOptions: PortSMCOptions? = nil,
+                               livePowerOut: [LivePortPowerOut] = []) -> ChargerInfo {
         guard connected else { return .disconnected }
         var c = ChargerInfo(connected: true)
         let reg = battery?.adapter
@@ -516,7 +517,9 @@ public enum ChargerResolver {
         }
 
         // Build full ports overview across all port controllers / IOPort nodes.
-        c.allPorts = resolvePortSummaries(battery: battery, ioPorts: ioPorts, activePowerInPortIndex: c.portIndex)
+        c.allPorts = resolvePortSummaries(battery: battery, ioPorts: ioPorts,
+                                          activePowerInPortIndex: c.portIndex,
+                                          livePowerOut: livePowerOut)
 
         let hvcIndex = iops?.hvcIndex ?? reg?.hvcIndex
         if c.profiles.isEmpty {
@@ -541,8 +544,11 @@ public enum ChargerResolver {
 
     /// Resolves all physical ports (both Power In, Power Out, connected data/eMarker, and idle),
     /// regardless of whether an external charger is currently connected.
+    /// Live 1 Hz SMC readings (`livePowerOut`) override stale `PowerOutDetails` and immediately
+    /// reflect plug-in / unplug transitions before `AppleSmartBattery` flushes (~30 s).
     public static func resolvePortSummaries(battery: BatteryInfo?, ioPorts: [PhysicalPortInfo],
-                                            activePowerInPortIndex: Int?) -> [PortSummary] {
+                                            activePowerInPortIndex: Int?,
+                                            livePowerOut: [LivePortPowerOut] = []) -> [PortSummary] {
         let ports = battery?.ports ?? []
         let fedList = battery?.fed ?? []
         let powerOutList = battery?.powerOut ?? []
@@ -551,13 +557,19 @@ public enum ChargerResolver {
             return ports.map { port in
                 let fed = fedList.first(where: { $0.index == port.index })
                 let ioPort = matchIOPort(for: port.index, fed: fed, ioPorts: ioPorts, totalControllers: ports.count)
-                let pOut = matchPowerOut(for: port.index, ioPort: ioPort, powerOut: powerOutList)
+                let liveSMC = matchLivePowerOut(for: port.index, ioPort: ioPort, livePowerOut: livePowerOut)
+                let smcUnplugged = liveSMC.map { !$0.isPluggedIn && !$0.isActiveSource } ?? false
+                let pOut = smcUnplugged ? nil : matchPowerOut(for: port.index, ioPort: ioPort, powerOut: powerOutList)
                 let isPowerIn = activePowerInPortIndex == port.index
-                let isPowerOut = !isPowerIn && (pOut != nil || (ioPort?.connectionActive == true && ioPort?.statusPortRole == "Source"))
-                let connected = (ioPort?.connectionActive ?? false) || isPowerIn || isPowerOut
+                let isPowerOut = !isPowerIn && !smcUnplugged && (
+                    (liveSMC?.isActiveSource == true)
+                    || pOut != nil
+                    || (ioPort?.connectionActive == true && ioPort?.statusPortRole == "Source")
+                )
+                let connected = isPowerIn || isPowerOut || (!smcUnplugged && (ioPort?.connectionActive == true || liveSMC?.isPluggedIn == true))
                 let vid = connected ? (ioPort?.sop?.vendorID ?? ioPort?.usbDevice?.vendorID ?? fed?.vendorID) : nil
                 let pid = connected ? (ioPort?.sop?.productID ?? ioPort?.usbDevice?.productID ?? fed?.productID) : nil
-                let role = connected ? (ioPort?.statusPortRole ?? Format.powerRole(fed?.portPowerRole)) : nil
+                let role = connected ? (isPowerOut ? "Source" : (ioPort?.statusPortRole ?? Format.powerRole(fed?.portPowerRole))) : nil
                 let cableCompact: String? = {
                     guard connected else { return nil }
                     if let vdo = ioPort?.cableSOPPrime?.cableVDO { return vdo.badgeSummary }
@@ -565,6 +577,15 @@ public enum ChargerResolver {
                     if ioPort?.statusVconnActive == true { return "No eMarker" }
                     return nil
                 }()
+                let liveOutMW = isPowerOut ? (liveSMC?.livePowerMW ?? pOut?.livePowerMW) : nil
+                let cfgOutMW: Int? = if isPowerOut {
+                    liveSMC?.pdPowerMW ?? pOut?.pdPowerMW ?? pOut.flatMap {
+                        guard let v = $0.configuredVoltageMV, let i = $0.configuredCurrentMA else { return nil }
+                        return v * i / 1000
+                    }
+                } else {
+                    nil
+                }
                 return PortSummary(
                     controllerIndex: port.index,
                     name: ioPort?.displayName ?? "Port #\(port.index)",
@@ -572,13 +593,10 @@ public enum ChargerResolver {
                     isConnected: connected,
                     isPowerOut: isPowerOut,
                     maxPowerMW: isPowerIn ? port.maxPowerMW : nil,
-                    powerOutLiveMW: pOut?.livePowerMW,
-                    powerOutConfiguredMW: pOut?.pdPowerMW ?? pOut.flatMap {
-                        guard let v = $0.configuredVoltageMV, let i = $0.configuredCurrentMA else { return nil }
-                        return v * i / 1000
-                    },
+                    powerOutLiveMW: liveOutMW,
+                    powerOutConfiguredMW: cfgOutMW,
                     portRole: role,
-                    orientationText: ioPort?.orientationText,
+                    orientationText: connected ? ioPort?.orientationText : nil,
                     deviceName: connected ? ioPort?.usbDevice?.productName : nil,
                     vendorID: vid,
                     productID: pid,
@@ -589,10 +607,16 @@ public enum ChargerResolver {
             }
         } else if !ioPorts.isEmpty {
             return ioPorts.enumerated().map { idx, ioPort in
-                let pOut = matchPowerOut(for: idx, ioPort: ioPort, powerOut: powerOutList)
+                let liveSMC = matchLivePowerOut(for: idx, ioPort: ioPort, livePowerOut: livePowerOut)
+                let smcUnplugged = liveSMC.map { !$0.isPluggedIn && !$0.isActiveSource } ?? false
+                let pOut = smcUnplugged ? nil : matchPowerOut(for: idx, ioPort: ioPort, powerOut: powerOutList)
                 let isPowerIn = activePowerInPortIndex == idx || ioPort.powerInActive == true
-                let isPowerOut = !isPowerIn && (pOut != nil || (ioPort.connectionActive && ioPort.statusPortRole == "Source"))
-                let connected = ioPort.connectionActive || isPowerIn || isPowerOut
+                let isPowerOut = !isPowerIn && !smcUnplugged && (
+                    (liveSMC?.isActiveSource == true)
+                    || pOut != nil
+                    || (ioPort.connectionActive && ioPort.statusPortRole == "Source")
+                )
+                let connected = isPowerIn || isPowerOut || (!smcUnplugged && (ioPort.connectionActive || liveSMC?.isPluggedIn == true))
                 let cableCompact: String? = {
                     guard connected else { return nil }
                     if let vdo = ioPort.cableSOPPrime?.cableVDO { return vdo.badgeSummary }
@@ -606,16 +630,28 @@ public enum ChargerResolver {
                     isActivePower: isPowerIn,
                     isConnected: connected,
                     isPowerOut: isPowerOut,
-                    powerOutLiveMW: pOut?.livePowerMW,
-                    powerOutConfiguredMW: pOut?.pdPowerMW,
-                    portRole: connected ? ioPort.statusPortRole : nil,
-                    orientationText: ioPort.orientationText,
+                    powerOutLiveMW: isPowerOut ? (liveSMC?.livePowerMW ?? pOut?.livePowerMW) : nil,
+                    powerOutConfiguredMW: isPowerOut ? (liveSMC?.pdPowerMW ?? pOut?.pdPowerMW) : nil,
+                    portRole: connected ? (isPowerOut ? "Source" : ioPort.statusPortRole) : nil,
+                    orientationText: connected ? ioPort.orientationText : nil,
                     deviceName: connected ? ioPort.usbDevice?.productName : nil,
                     vendorID: connected ? (ioPort.sop?.vendorID ?? ioPort.usbDevice?.vendorID) : nil,
                     productID: connected ? (ioPort.sop?.productID ?? ioPort.usbDevice?.productID) : nil,
                     cableCompactSummary: cableCompact,
                     connectionCount: ioPort.connectionCount,
                     overcurrentCount: ioPort.overcurrentCount)
+            }
+        } else if !livePowerOut.isEmpty {
+            return livePowerOut.filter(\.isActiveSource).map { liveSMC in
+                PortSummary(
+                    controllerIndex: liveSMC.controllerIndex,
+                    name: "USB-C #\(liveSMC.portIndex)",
+                    isActivePower: false,
+                    isConnected: true,
+                    isPowerOut: true,
+                    powerOutLiveMW: liveSMC.livePowerMW,
+                    powerOutConfiguredMW: liveSMC.pdPowerMW,
+                    portRole: "Source")
             }
         } else if !powerOutList.isEmpty {
             return powerOutList.map { pOut in
@@ -634,19 +670,21 @@ public enum ChargerResolver {
         return []
     }
 
-    /// Resolves all ports where the Mac is acting as Power Source (from `PowerOutDetails` or
-    /// `IOPort` `Source` role) or has a non-charging connected cable with an eMarker (`SOP'`).
+    /// Resolves all ports where the Mac is acting as Power Source (from live 1 Hz SMC `D<p>J*`,
+    /// `PowerOutDetails`, or `IOPort` `Source` role) or has a non-charging connected cable with an eMarker (`SOP'`).
     public static func resolvePowerOutPorts(battery: BatteryInfo?, ioPorts: [PhysicalPortInfo],
-                                            activePowerInPortIndex: Int?) -> [PowerOutPortInfo] {
+                                            activePowerInPortIndex: Int?,
+                                            livePowerOut: [LivePortPowerOut] = []) -> [PowerOutPortInfo] {
         let ports = battery?.ports ?? []
         let fedList = battery?.fed ?? []
         let powerOutList = battery?.powerOut ?? []
         var result: [PowerOutPortInfo] = []
         var matchedPowerOutIndices: Set<Int> = []
+        var matchedLiveIndices: Set<Int> = []
 
         func makePort(controllerIndex: Int, ioPort: PhysicalPortInfo?, fed: FedEntry?,
-                      pOut: PowerOutEntry?) -> PowerOutPortInfo {
-            let portNum = ioPort?.portNumber ?? pOut?.portIndex ?? (controllerIndex + 1)
+                      pOut: PowerOutEntry?, liveSMC: LivePortPowerOut?) -> PowerOutPortInfo {
+            let portNum = ioPort?.portNumber ?? liveSMC?.portIndex ?? pOut?.portIndex ?? (controllerIndex + 1)
             let portName = ioPort?.displayName ?? "USB-C #\(portNum)"
             let sop = ioPort?.sop
             let sopP = ioPort?.cableSOPPrime
@@ -654,8 +692,35 @@ public enum ChargerResolver {
             let vid = sop?.vendorID ?? fed?.vendorID ?? usb?.vendorID
             let pid = sop?.productID ?? fed?.productID ?? usb?.productID
             let pdRev = fed?.pdSpecRevision ?? sop?.specRevision.flatMap { $0 >= 1 ? $0 - 1 : nil }
-            let role = ioPort?.statusPortRole ?? Format.powerRole(fed?.portPowerRole) ?? (pOut != nil ? "Source" : nil)
+            let role = ioPort?.statusPortRole
+                ?? (liveSMC?.isActiveSource == true ? "Source" : nil)
+                ?? Format.powerRole(fed?.portPowerRole)
+                ?? (pOut != nil ? "Source" : nil)
             let cableVDO = sopP?.cableVDO
+
+            // Live 1 Hz SMC readings take precedence over ~30 s AppleSmartBattery.PowerOutDetails.
+            let useLive = liveSMC?.isActiveSource == true
+            let livePDMW = useLive ? liveSMC?.pdPowerMW : nil
+            let pdPowerMW = livePDMW ?? pOut?.pdPowerMW
+            let cfgVoltageMV = pOut?.configuredVoltageMV ?? (pdPowerMW != nil ? 5000 : nil)
+            // If live SMC PD budget changed (e.g. multi-port throttling 15 W → 7.5 W) before
+            // PowerOutDetails flushes, recompute configured current from live `pdPowerMW` instead
+            // of mixing stale 3 A with live 7.5 W.
+            let cfgCurrentMA: Int? = if let livePDMW, livePDMW > 0, let v = cfgVoltageMV, v > 0,
+                                        pOut?.pdPowerMW != livePDMW {
+                livePDMW * 1000 / v
+            } else {
+                pOut?.configuredCurrentMA ?? pdPowerMW.flatMap { mw in
+                    guard let v = cfgVoltageMV, v > 0, mw > 0 else { return nil }
+                    return mw * 1000 / v
+                }
+            }
+            let liveVoltageMV = (useLive ? liveSMC?.liveVoltageMV : nil) ?? pOut?.liveVoltageMV
+            let liveCurrentMA = (useLive ? liveSMC?.liveCurrentMA : nil) ?? pOut?.liveCurrentMA
+            let livePowerMW = (useLive ? liveSMC?.livePowerMW : nil) ?? pOut?.livePowerMW
+            let wakePoolMW = (useLive ? liveSMC?.usbWakePoolPowerMW : nil) ?? pOut?.usbWakePoolPowerMW
+            let sleepPoolMW = (useLive ? liveSMC?.usbSleepPoolPowerMW : nil) ?? pOut?.usbSleepPoolPowerMW
+
             return PowerOutPortInfo(
                 controllerIndex: controllerIndex,
                 portNumber: portNum,
@@ -674,15 +739,15 @@ public enum ChargerResolver {
                 partnerIdentity: sop?.identityHeader,
                 dualRolePower: fed?.dualRolePower,
                 usbSpeed: usb?.speedSummary,
-                configuredVoltageMV: pOut?.configuredVoltageMV,
-                configuredCurrentMA: pOut?.configuredCurrentMA,
-                pdPowerMW: pOut?.pdPowerMW,
-                liveVoltageMV: pOut?.liveVoltageMV,
-                liveCurrentMA: pOut?.liveCurrentMA,
-                livePowerMW: pOut?.livePowerMW,
+                configuredVoltageMV: cfgVoltageMV,
+                configuredCurrentMA: cfgCurrentMA,
+                pdPowerMW: pdPowerMW,
+                liveVoltageMV: liveVoltageMV,
+                liveCurrentMA: liveCurrentMA,
+                livePowerMW: livePowerMW,
                 filteredPowerMW: pOut?.filteredPowerMW,
-                usbWakePoolPowerMW: pOut?.usbWakePoolPowerMW,
-                usbSleepPoolPowerMW: pOut?.usbSleepPoolPowerMW,
+                usbWakePoolPowerMW: wakePoolMW,
+                usbSleepPoolPowerMW: sleepPoolMW,
                 vconnCurrentMA: pOut?.vconnCurrentMA,
                 vconnMaxCurrentMA: pOut?.vconnMaxCurrentMA,
                 vconnPowerMW: pOut?.vconnPowerMW,
@@ -703,33 +768,69 @@ public enum ChargerResolver {
                 if activePowerInPortIndex == port.index { continue }
                 let fed = fedList.first(where: { $0.index == port.index })
                 let ioPort = matchIOPort(for: port.index, fed: fed, ioPorts: ioPorts, totalControllers: ports.count)
+                let liveSMC = matchLivePowerOut(for: port.index, ioPort: ioPort, livePowerOut: livePowerOut)
+                if let liveSMC { matchedLiveIndices.insert(liveSMC.controllerIndex) }
+                let smcUnplugged = liveSMC.map { !$0.isPluggedIn && !$0.isActiveSource } ?? false
                 let pOut = matchPowerOut(for: port.index, ioPort: ioPort, powerOut: powerOutList)
                 if let pOut { matchedPowerOutIndices.insert(pOut.portIndex) }
-                let isSource = pOut != nil
+                guard !smcUnplugged else { continue }
+                let isSource = (liveSMC?.isActiveSource == true)
+                    || pOut != nil
                     || (ioPort?.connectionActive == true && (ioPort?.statusPortRole == "Source" || fed?.portPowerRole == 1))
                 let hasCable = ioPort?.connectionActive == true && ioPort?.cableSOPPrime != nil
                 guard isSource || hasCable else { continue }
-                result.append(makePort(controllerIndex: port.index, ioPort: ioPort, fed: fed, pOut: pOut))
+                result.append(makePort(controllerIndex: port.index, ioPort: ioPort, fed: fed, pOut: pOut, liveSMC: liveSMC))
             }
         } else if !ioPorts.isEmpty {
             for (idx, ioPort) in ioPorts.enumerated() {
                 if activePowerInPortIndex == idx || ioPort.powerInActive == true { continue }
+                let liveSMC = matchLivePowerOut(for: idx, ioPort: ioPort, livePowerOut: livePowerOut)
+                if let liveSMC { matchedLiveIndices.insert(liveSMC.controllerIndex) }
+                let smcUnplugged = liveSMC.map { !$0.isPluggedIn && !$0.isActiveSource } ?? false
                 let pOut = matchPowerOut(for: idx, ioPort: ioPort, powerOut: powerOutList)
                 if let pOut { matchedPowerOutIndices.insert(pOut.portIndex) }
-                let isSource = pOut != nil || (ioPort.connectionActive && ioPort.statusPortRole == "Source")
+                guard !smcUnplugged else { continue }
+                let isSource = (liveSMC?.isActiveSource == true)
+                    || pOut != nil
+                    || (ioPort.connectionActive && ioPort.statusPortRole == "Source")
                 let hasCable = ioPort.connectionActive && ioPort.cableSOPPrime != nil
                 guard isSource || hasCable else { continue }
-                result.append(makePort(controllerIndex: idx, ioPort: ioPort, fed: nil, pOut: pOut))
+                result.append(makePort(controllerIndex: idx, ioPort: ioPort, fed: nil, pOut: pOut, liveSMC: liveSMC))
             }
         }
 
-        // Any PowerOutDetails entry that didn't match a PortController/IOPort slot still surfaces.
+        // Any active SMC outgoing port not matched to a PortController/IOPort slot still surfaces.
+        for liveSMC in livePowerOut where liveSMC.isActiveSource && !matchedLiveIndices.contains(liveSMC.controllerIndex) {
+            if activePowerInPortIndex == liveSMC.controllerIndex { continue }
+            let pOut = powerOutList.first(where: { $0.portIndex == liveSMC.portIndex })
+            if let pOut { matchedPowerOutIndices.insert(pOut.portIndex) }
+            result.append(makePort(controllerIndex: liveSMC.controllerIndex, ioPort: nil, fed: nil, pOut: pOut, liveSMC: liveSMC))
+        }
+
+        // Any PowerOutDetails entry that didn't match a PortController/IOPort/SMC slot still surfaces
+        // unless SMC explicitly reports that port as unplugged.
         for pOut in powerOutList where !matchedPowerOutIndices.contains(pOut.portIndex) {
             let idx = max(0, pOut.portIndex - 1)
-            result.append(makePort(controllerIndex: idx, ioPort: nil, fed: nil, pOut: pOut))
+            if let liveSMC = livePowerOut.first(where: { $0.controllerIndex == idx }),
+               !liveSMC.isPluggedIn && !liveSMC.isActiveSource {
+                continue
+            }
+            result.append(makePort(controllerIndex: idx, ioPort: nil, fed: nil, pOut: pOut, liveSMC: nil))
         }
 
         return result.sorted { $0.controllerIndex < $1.controllerIndex }
+    }
+
+    static func matchLivePowerOut(for controllerIndex: Int, ioPort: PhysicalPortInfo?,
+                                  livePowerOut: [LivePortPowerOut]) -> LivePortPowerOut? {
+        guard !livePowerOut.isEmpty else { return nil }
+        if let ioPort {
+            if ioPort.portType.localizedCaseInsensitiveContains("MagSafe") { return nil }
+            if let byNum = livePowerOut.first(where: { $0.portIndex == ioPort.portNumber }) {
+                return byNum
+            }
+        }
+        return livePowerOut.first(where: { $0.controllerIndex == controllerIndex })
     }
 
     static func matchPowerOut(for controllerIndex: Int, ioPort: PhysicalPortInfo?,

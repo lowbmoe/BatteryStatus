@@ -62,6 +62,51 @@ public struct PortSMCOptions: Sendable, Codable, Equatable {
     }
 }
 
+/// Real-time 1 Hz per-port USB-C outgoing power reading from AppleSMC
+/// (`D<p>JV`, `D<p>JI`, `D<p>JG`, `D<p>JF`, `D<p>JE`, `D<p>PR`, `D<p>pi`).
+public struct LivePortPowerOut: Sendable, Codable, Equatable {
+    /// 0-based controller index (`p = controllerIndex + 1` in SMC keys).
+    public var controllerIndex: Int
+    /// Live plug-in flag (`D<p>pi`).
+    public var isPluggedIn: Bool
+    /// Live port power role (`D<p>PR`: `1` = Source, `0` = Sink/Idle).
+    public var isSource: Bool
+    /// Live outgoing VBUS voltage, mV (`D<p>JV` in V × 1000).
+    public var liveVoltageMV: Int?
+    /// Live outgoing VBUS current, mA (`D<p>JI` in A × 1000).
+    public var liveCurrentMA: Int?
+    /// Live instantaneous outgoing power, mW (`D<p>JV × D<p>JI × 1000`).
+    public var livePowerMW: Int?
+    /// Live negotiated outgoing USB-PD power budget, mW (`D<p>JG`).
+    public var pdPowerMW: Int?
+    /// Live USB wake bus power pool, mW (`D<p>JF`).
+    public var usbWakePoolPowerMW: Int?
+    /// Live USB sleep bus power pool, mW (`D<p>JE`).
+    public var usbSleepPoolPowerMW: Int?
+
+    public init(controllerIndex: Int, isPluggedIn: Bool, isSource: Bool,
+                liveVoltageMV: Int? = nil, liveCurrentMA: Int? = nil, livePowerMW: Int? = nil,
+                pdPowerMW: Int? = nil, usbWakePoolPowerMW: Int? = nil, usbSleepPoolPowerMW: Int? = nil) {
+        self.controllerIndex = controllerIndex
+        self.isPluggedIn = isPluggedIn
+        self.isSource = isSource
+        self.liveVoltageMV = liveVoltageMV
+        self.liveCurrentMA = liveCurrentMA
+        self.livePowerMW = livePowerMW
+        self.pdPowerMW = pdPowerMW
+        self.usbWakePoolPowerMW = usbWakePoolPowerMW
+        self.usbSleepPoolPowerMW = usbSleepPoolPowerMW
+    }
+
+    /// 1-based physical port index matching `PowerOutDetails.PortIndex`.
+    public var portIndex: Int { controllerIndex + 1 }
+
+    /// Whether SMC currently observes active outgoing power sourcing on this port.
+    public var isActiveSource: Bool {
+        isSource || (isPluggedIn && (liveVoltageMV ?? 0) >= 1000 && (pdPowerMW ?? 0) > 0)
+    }
+}
+
 /// Reads one `LiveSample` from the SMC.
 public final class LiveSampler {
     private let smc: SMCClient?
@@ -110,6 +155,50 @@ public final class LiveSampler {
         let bi = smc.double("D\(p)BI").flatMap { $0 > 0 ? Int($0.rounded()) : nil }
         guard rp != nil || bi != nil else { return nil }
         return PortSMCOptions(portIndex: portIndex, typeCRpCurrentMA: rp, brickIDCurrentMA: bi)
+    }
+
+    /// Samples live 1 Hz per-port USB-C outgoing power telemetry from AppleSMC (`D<p>JV`, `D<p>JI`,
+    /// `D<p>JG`, `D<p>JF`, `D<p>JE`, `D<p>PR`, `D<p>pi`) across `0..<portCount`.
+    public func livePowerOut(portCount: Int) -> [LivePortPowerOut] {
+        guard let smc, portCount > 0 else { return [] }
+        let limit = min(portCount, 9)
+        var out: [LivePortPowerOut] = []
+        out.reserveCapacity(limit)
+        for idx in 0..<limit {
+            let p = idx + 1
+            let vRaw = smc.double("D\(p)JV")
+            let iRaw = smc.double("D\(p)JI")
+            let prRaw = smc.double("D\(p)PR")
+            let piRaw = smc.double("D\(p)pi")
+            // Skip ports/machines that don't expose Apple Silicon D<p>J* port telemetry.
+            guard vRaw != nil || iRaw != nil || prRaw != nil || piRaw != nil else { continue }
+
+            let isPlugged = (piRaw ?? 0) > 0.5
+            let isSource = (prRaw ?? 0) > 0.5
+            let vV = vRaw.flatMap { (0.5...55.0).contains($0) ? $0 : nil }
+            let iA = iRaw.flatMap { (0.0...10.0).contains($0) ? $0 : nil }
+            let vMV = vV.map { Int(($0 * 1000).rounded()) }
+            let iMA = iA.map { Int(($0 * 1000).rounded()) }
+            let pMW: Int? = if let vV, let iA {
+                Int((vV * iA * 1000).rounded())
+            } else {
+                nil
+            }
+            let pdMW = smc.double("D\(p)JG").flatMap { $0 > 0 ? Int($0.rounded()) : nil }
+            let wakeMW = smc.double("D\(p)JF").flatMap { $0 >= 0 ? Int($0.rounded()) : nil }
+            let sleepMW = smc.double("D\(p)JE").flatMap { $0 >= 0 ? Int($0.rounded()) : nil }
+            out.append(LivePortPowerOut(
+                controllerIndex: idx,
+                isPluggedIn: isPlugged,
+                isSource: isSource,
+                liveVoltageMV: vMV,
+                liveCurrentMA: iMA,
+                livePowerMW: pMW,
+                pdPowerMW: pdMW,
+                usbWakePoolPowerMW: wakeMW,
+                usbSleepPoolPowerMW: sleepMW))
+        }
+        return out
     }
 
     /// Values of every key this tool reads, for the raw-data view.
